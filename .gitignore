@@ -1,0 +1,8 @@
+# Ignore everything
+*
+
+# But not these
+!.gitignore
+
+!projet_info4304/
+!projet_info4304/**

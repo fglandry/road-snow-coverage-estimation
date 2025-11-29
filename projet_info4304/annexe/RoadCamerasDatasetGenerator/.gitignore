@@ -1,0 +1,7 @@
+utils.py
+*.pyc
+
+**/camera_images
+**/collector
+**/keys
+**/tables
