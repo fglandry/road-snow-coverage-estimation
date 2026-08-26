@@ -1,8 +1,6 @@
-# Ignore everything
-*
+dist/
+build/
+*.egg-info/
+*.pyc
 
-# But not these
-!.gitignore
-
-!projet_info4304/
-!projet_info4304/**
+dataset/

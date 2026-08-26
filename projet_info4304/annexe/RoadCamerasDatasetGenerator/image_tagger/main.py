@@ -2,7 +2,7 @@ import PySimpleGUI as sg
 import os
 from PIL import ImageTk, Image
 
-DATASET_PATH = "D:/Dropbox/_Universite/_Maitrise/Hiver2022/INFO4304/Projet/Dataset"
+DATASET_PATH = "/home/francois/MASTER/road-snow-coverage-estimation/dataset"
 EVENTS_LIST = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "NA", "Skip"]
 
 def start_GUI(list_of_files):
