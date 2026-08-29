@@ -11,54 +11,31 @@ import argparse
 from datetime import datetime
 from pathlib import Path
 
+import matplotlib
+
+matplotlib.use("Agg")
 import torch
-from torch.utils.data import DataLoader, Dataset
-from PIL import Image
+from torch.utils.data import DataLoader
+from PIL import ImageFile
 from tqdm import tqdm
-from transformers import AutoImageProcessor, AutoModelForImageClassification
+from transformers import AutoImageProcessor
+
+from dataset import RoadSnowDataset
+from model import SnowCoverageRegressor, load_checkpoint, save_checkpoint
 
 DATASET_DIR = Path(__file__).resolve().parent / "dataset" / "stratified"
-
-from PIL import Image, ImageFile
+RAW_DATASET_DIR = Path(__file__).resolve().parent / "dataset" / "dataset"
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 
-class RoadSnowDataset(Dataset):
-    """Images labeled by a `<label>_` filename prefix, regressed as a float."""
-
-    def __init__(self, split_dir, image_processor):
-        self.paths = []
-        for path in sorted(Path(split_dir).iterdir()):
-            if not path.is_file():
-                continue
-            try:
-                Image.open(path).convert("RGB").load()
-            except Exception as e:
-                print(f"  skipping unreadable image {path}: {e}")
-                continue
-            self.paths.append(path)
-        self.image_processor = image_processor
-
-    def __len__(self):
-        return len(self.paths)
-
-    def __getitem__(self, idx):
-        path = self.paths[idx]
-        label = float(path.name.split("_", 1)[0])
-        image = Image.open(path).convert("RGB")
-        pixel_values = self.image_processor(image, return_tensors="pt")["pixel_values"][0]
-        return pixel_values, torch.tensor(label, dtype=torch.float32)
-
-
-def build_model(model_name):
+def build_model(model_name, history_len):
     """
-    Supported models: "google/vit-base-patch16-224-in21k"
+    Supported models: any Hugging Face vision backbone, e.g.
+    "google/vit-base-patch16-224-in21k", "facebook/convnext-tiny-224"
     """
     image_processor = AutoImageProcessor.from_pretrained(model_name)
-    model = AutoModelForImageClassification.from_pretrained(
-        model_name, num_labels=1, problem_type="regression", ignore_mismatched_sizes=True
-    )
+    model = SnowCoverageRegressor(model_name, history_len)
     return model, image_processor
 
 
@@ -68,10 +45,11 @@ def run_epoch(model, loader, device, optimizer=None):
     total_loss, total_abs_err, n = 0.0, 0.0, 0
 
     with torch.set_grad_enabled(train):
-        for pixel_values, labels in tqdm(loader, leave=False):
-            pixel_values, labels = pixel_values.to(device), labels.to(device)
-            outputs = model(pixel_values=pixel_values, labels=labels)
-            loss = outputs.loss
+        for pixel_values, history_pixel_values, labels in tqdm(loader, leave=False):
+            pixel_values = pixel_values.to(device)
+            history_pixel_values = history_pixel_values.to(device)
+            labels = labels.to(device)
+            loss, preds = model(pixel_values=pixel_values, history_pixel_values=history_pixel_values, labels=labels)
 
             if train:
                 optimizer.zero_grad()
@@ -80,7 +58,7 @@ def run_epoch(model, loader, device, optimizer=None):
 
             batch_size = labels.size(0)
             total_loss += loss.item() * batch_size
-            total_abs_err += (outputs.logits.squeeze(-1) - labels).abs().sum().item()
+            total_abs_err += (preds - labels).abs().sum().item()
             n += batch_size
 
     return total_loss / n, total_abs_err / n
@@ -88,24 +66,28 @@ def run_epoch(model, loader, device, optimizer=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", default="facebook/convnext-tiny-224", help="Hugging Face model checkpoint")
+    parser.add_argument("--model", default="google/vit-base-patch16-224-in21k", help="Hugging Face model checkpoint")
     parser.add_argument("--dataset-dir", default=str(DATASET_DIR), help="Directory containing train/val/test subfolders")
+    parser.add_argument("--history-dir", default=str(RAW_DATASET_DIR), help="Directory of per-camera subfolders holding every raw frame, for historical context")
+    parser.add_argument("--history-len", type=int, default=2, help="Number of past frames to feed the model alongside the current one")
     parser.add_argument("--output-dir", default="checkpoints", help="Where to save the best checkpoint")
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument("--debug", action="store_true", help="Save a plot of the 10 history frames + current frame for every training sample fetched, to debug_samples/")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
-    model, image_processor = build_model(args.model)
+    model, image_processor = build_model(args.model, args.history_len)
     model.to(device)
 
     dataset_dir = Path(args.dataset_dir)
-    train_set = RoadSnowDataset(dataset_dir / "train", image_processor)
-    val_set = RoadSnowDataset(dataset_dir / "val", image_processor)
+    debug_dir = "debug_samples" if args.debug else None
+    train_set = RoadSnowDataset(dataset_dir / "train", image_processor, args.history_dir, args.history_len, debug_dir)
+    val_set = RoadSnowDataset(dataset_dir / "val", image_processor, args.history_dir, args.history_len)
     train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers)
     val_loader = DataLoader(val_set, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
 
@@ -126,16 +108,15 @@ def main():
 
         if val_loss < best_val_loss:
             best_val_loss = val_loss
-            model.save_pretrained(run_dir / "best")
-            image_processor.save_pretrained(run_dir / "best")
+            save_checkpoint(model, image_processor, run_dir / "best")
             print(f"  saved new best checkpoint (val_loss={val_loss:.4f})")
 
     if best_val_loss == float("inf"):
         print("no checkpoint was saved (val_loss never improved); skipping test evaluation")
         return
 
-    best_model = AutoModelForImageClassification.from_pretrained(run_dir / "best").to(device)
-    test_set = RoadSnowDataset(dataset_dir / "test", image_processor)
+    best_model, _ = load_checkpoint(run_dir / "best", device)
+    test_set = RoadSnowDataset(dataset_dir / "test", image_processor, args.history_dir, args.history_len)
     test_loader = DataLoader(test_set, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
     test_loss, test_mae = run_epoch(best_model, test_loader, device)
     print(f"test_loss={test_loss:.4f} test_mae={test_mae:.4f}")
