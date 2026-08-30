@@ -21,7 +21,8 @@ from tqdm import tqdm
 from transformers import AutoImageProcessor
 
 from dataset import RoadSnowDataset
-from model import SnowCoverageRegressor, load_checkpoint, save_checkpoint
+from model import SnowCoverageRegressor, SnowCoverageEmbeddingRegressor
+from model import load_checkpoint, save_checkpoint
 
 DATASET_DIR = Path(__file__).resolve().parent / "dataset" / "stratified"
 RAW_DATASET_DIR = Path(__file__).resolve().parent / "dataset" / "dataset"
@@ -29,13 +30,16 @@ RAW_DATASET_DIR = Path(__file__).resolve().parent / "dataset" / "dataset"
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 
-def build_model(model_name, history_len):
+def build_model(args, history_len, pretrained_backbone=None):
     """
     Supported models: any Hugging Face vision backbone, e.g.
     "google/vit-base-patch16-224-in21k", "facebook/convnext-tiny-224"
     """
-    image_processor = AutoImageProcessor.from_pretrained(model_name)
-    model = SnowCoverageRegressor(model_name, history_len)
+    image_processor = AutoImageProcessor.from_pretrained(args.model)
+    if args.encoder_only:
+        model = SnowCoverageEmbeddingRegressor(args.model)
+    else:
+        model = SnowCoverageRegressor(args.model, history_len, pretrained_backbone=pretrained_backbone)
     return model, image_processor
 
 
@@ -63,26 +67,7 @@ def run_epoch(model, loader, device, optimizer=None):
 
     return total_loss / n, total_abs_err / n
 
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", default="google/vit-base-patch16-224-in21k", help="Hugging Face model checkpoint")
-    parser.add_argument("--dataset-dir", default=str(DATASET_DIR), help="Directory containing train/val/test subfolders")
-    parser.add_argument("--history-dir", default=str(RAW_DATASET_DIR), help="Directory of per-camera subfolders holding every raw frame, for historical context")
-    parser.add_argument("--history-len", type=int, default=2, help="Number of past frames to feed the model alongside the current one")
-    parser.add_argument("--output-dir", default="checkpoints", help="Where to save the best checkpoint")
-    parser.add_argument("--epochs", type=int, default=50)
-    parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--lr", type=float, default=5e-5)
-    parser.add_argument("--num-workers", type=int, default=4)
-    parser.add_argument("--debug", action="store_true", help="Save a plot of the 10 history frames + current frame for every training sample fetched, to debug_samples/")
-    args = parser.parse_args()
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Using device: {device}")
-
-    model, image_processor = build_model(args.model, args.history_len)
-    model.to(device)
+def train(args, device, model, image_processor):
 
     dataset_dir = Path(args.dataset_dir)
     debug_dir = "debug_samples" if args.debug else None
@@ -115,7 +100,43 @@ def main():
         print("no checkpoint was saved (val_loss never improved); skipping test evaluation")
         return
 
-    best_model, _ = load_checkpoint(run_dir / "best", device)
+    best_model, _ = load_checkpoint(args, run_dir / "best", device)
+    return best_model
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", default="google/vit-base-patch16-224-in21k", help="Hugging Face model checkpoint")
+    parser.add_argument("--dataset-dir", default=str(DATASET_DIR), help="Directory containing train/val/test subfolders")
+    parser.add_argument("--history-dir", default=str(RAW_DATASET_DIR), help="Directory of per-camera subfolders holding every raw frame, for historical context")
+    parser.add_argument("--history-len", type=int, default=31, help="Number of past frames to feed the model alongside the current one")
+    parser.add_argument("--output-dir", default="checkpoints", help="Where to save the best checkpoint")
+    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--lr", type=float, default=5e-5)
+    parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument("--debug", action="store_true", help="Save a plot of the 10 history frames + current frame for every training sample fetched, to debug_samples/")
+    parser.add_argument("--encoder_only", default=False)
+    parser.add_argument("--test-only-path", default=None)
+    parser.add_argument("--pretrained-backbone", \
+                        default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260829_130505/best", \
+                        help="Path to a checkpoint dir under checkpoints/ (e.g. checkpoints/<run>/best) whose backbone weights (from a SnowCoverageBasicRegressor or SnowCoverageRegressor run) should initialize this model's backbone")
+    args = parser.parse_args()
+
+    if args.encoder_only:
+        args.batch_size = 16
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device}")
+
+    model, image_processor = build_model(args, args.history_len, args.pretrained_backbone)
+    model.to(device)
+
+    if args.test_only_path:
+        best_model, _ = load_checkpoint(args, Path(args.test_only_path) / "best", device)
+    else:
+        best_model = train(args, device, model, image_processor)
+
+    dataset_dir = Path(args.dataset_dir)
     test_set = RoadSnowDataset(dataset_dir / "test", image_processor, args.history_dir, args.history_len)
     test_loader = DataLoader(test_set, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
     test_loss, test_mae = run_epoch(best_model, test_loader, device)
