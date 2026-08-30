@@ -9,7 +9,6 @@ from transformers import AutoImageProcessor, AutoModel
 
 from time_embeddings import TimeEmbedding
 
-
 class SnowCoverageEmbeddingRegressor(nn.Module):
     """Regression head on top of a Hugging Face vision backbone."""
 
@@ -92,7 +91,6 @@ class SnowCoverageRegressor(nn.Module):
         sequence = torch.stack(embeddings, dim=1)  # (batch, history_len + 1, hidden_size)
 
         # relative to the oldest frame, computed in double precision since raw
-        # unix timestamps lose seconds-level precision in float32
         relative_timestamps = (timestamps - timestamps[:, -1:]).float()
         time_emb = self.time_embedding(relative_timestamps.unsqueeze(-1))
 
