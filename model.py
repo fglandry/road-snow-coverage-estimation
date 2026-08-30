@@ -7,6 +7,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoImageProcessor, AutoModel
 
+from time_embeddings import TimeEmbedding
+
 
 class SnowCoverageEmbeddingRegressor(nn.Module):
     """Regression head on top of a Hugging Face vision backbone."""
@@ -62,6 +64,7 @@ class SnowCoverageRegressor(nn.Module):
             hidden_size = self.backbone.config.hidden_sizes[-1]
 
         self.position_embedding = nn.Parameter(torch.zeros(history_len + 1, hidden_size))
+        self.time_embedding = TimeEmbedding(hidden_size)
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=hidden_size,
             nhead=num_heads,
@@ -78,7 +81,7 @@ class SnowCoverageRegressor(nn.Module):
             pooled = outputs.last_hidden_state[:, 0]
         return pooled.flatten(1)
 
-    def forward(self, pixel_values, history_pixel_values, labels=None):
+    def forward(self, pixel_values, history_pixel_values, timestamps, labels=None):
         history_len = history_pixel_values.shape[1]
 
         embeddings = []
@@ -87,7 +90,13 @@ class SnowCoverageRegressor(nn.Module):
         embeddings.append(self._encode(pixel_values))
 
         sequence = torch.stack(embeddings, dim=1)  # (batch, history_len + 1, hidden_size)
-        sequence = sequence + self.position_embedding
+
+        # relative to the oldest frame, computed in double precision since raw
+        # unix timestamps lose seconds-level precision in float32
+        relative_timestamps = (timestamps - timestamps[:, -1:]).float()
+        time_emb = self.time_embedding(relative_timestamps.unsqueeze(-1))
+
+        sequence = sequence + time_emb # + self.position_embedding
         encoded = self.temporal_encoder(sequence)
 
         current_embedding = encoded[:, -1]

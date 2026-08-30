@@ -49,11 +49,17 @@ def run_epoch(model, loader, device, optimizer=None):
     total_loss, total_abs_err, n = 0.0, 0.0, 0
 
     with torch.set_grad_enabled(train):
-        for pixel_values, history_pixel_values, labels in tqdm(loader, leave=False):
+        for pixel_values, history_pixel_values, timestamps, labels in tqdm(loader, leave=False):
             pixel_values = pixel_values.to(device)
             history_pixel_values = history_pixel_values.to(device)
+            timestamps = timestamps.to(device)
             labels = labels.to(device)
-            loss, preds = model(pixel_values=pixel_values, history_pixel_values=history_pixel_values, labels=labels)
+            loss, preds = model(
+                pixel_values=pixel_values,
+                history_pixel_values=history_pixel_values,
+                timestamps=timestamps,
+                labels=labels,
+            )
 
             if train:
                 optimizer.zero_grad()
@@ -108,9 +114,9 @@ def main():
     parser.add_argument("--model", default="google/vit-base-patch16-224-in21k", help="Hugging Face model checkpoint")
     parser.add_argument("--dataset-dir", default=str(DATASET_DIR), help="Directory containing train/val/test subfolders")
     parser.add_argument("--history-dir", default=str(RAW_DATASET_DIR), help="Directory of per-camera subfolders holding every raw frame, for historical context")
-    parser.add_argument("--history-len", type=int, default=31, help="Number of past frames to feed the model alongside the current one")
+    parser.add_argument("--history-len", type=int, default=15, help="Number of past frames to feed the model alongside the current one")
     parser.add_argument("--output-dir", default="checkpoints", help="Where to save the best checkpoint")
-    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--num-workers", type=int, default=4)
