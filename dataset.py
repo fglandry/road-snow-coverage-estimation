@@ -94,19 +94,19 @@ class RoadSnowDataset(Dataset):
         plt.close(fig)
         print(f"  debug: saved {out_path}")
 
-    def _history_images(self, camera, timestamp):
+    def _history_images(self, camera, timestamp, step=3):
         entries = self._camera_frames(camera)
         timestamps = [entry[0] for entry in entries]
         end = bisect.bisect_left(timestamps, timestamp)
 
         history = []
-        i = end - 1
+        i = end - step
         while i >= 0 and len(history) < self.history_len:
             try:
                 history.append(self._load_image(entries[i][1]))
             except Exception as e:
                 print(f"  skipping unreadable history image {entries[i][1]}: {e}")
-            i -= 1
+            i -= step
         history.reverse()
         return history
 
@@ -132,10 +132,11 @@ class RoadSnowDataset(Dataset):
 
 
 def parse_camera_and_timestamp(filename):
-    """`<label>_<camera>_<timestamp>.<ext>` -> (camera, timestamp). Also accepts
-    filenames with no label prefix, i.e. `<camera>_<timestamp>.<ext>`."""
+    """`<label..>_cam_<id>_<timestamp>.<ext>` -> (camera, timestamp), where
+    `<label..>` is an arbitrary number of leading `_`-separated segments (e.g.
+    `4_3_cam_...`). Also accepts filenames with no label prefix at all, i.e.
+    `cam_<id>_<timestamp>.<ext>`."""
     stem = Path(filename).stem
-    if "_" in stem and stem.split("_", 1)[0].isdigit():
-        stem = stem.split("_", 1)[1]
+    stem = stem[stem.index("cam"):]
     camera, timestamp = stem.rsplit("_", 1)
     return camera, int(timestamp)
