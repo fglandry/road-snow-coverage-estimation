@@ -95,6 +95,8 @@ class RoadSnowDataset(Dataset):
         print(f"  debug: saved {out_path}")
 
     def _history_images(self, camera, timestamp, step=3):
+        """Returns a chronological list of (timestamp, pixel_values) for up to
+        `history_len` frames, each `step` frames apart, before `timestamp`."""
         entries = self._camera_frames(camera)
         timestamps = [entry[0] for entry in entries]
         end = bisect.bisect_left(timestamps, timestamp)
@@ -102,10 +104,11 @@ class RoadSnowDataset(Dataset):
         history = []
         i = end - step
         while i >= 0 and len(history) < self.history_len:
+            frame_timestamp, frame_path = entries[i]
             try:
-                history.append(self._load_image(entries[i][1]))
+                history.append((frame_timestamp, self._load_image(frame_path)))
             except Exception as e:
-                print(f"  skipping unreadable history image {entries[i][1]}: {e}")
+                print(f"  skipping unreadable history image {frame_path}: {e}")
             i -= step
         history.reverse()
         return history
@@ -119,16 +122,20 @@ class RoadSnowDataset(Dataset):
 
         history = self._history_images(camera, timestamp)
         if not history:
-            history = [pixel_values]
+            history = [(timestamp, pixel_values)]
         while len(history) < self.history_len:
             history.insert(0, history[0])
 
+        history_timestamps = [t for t, _ in history]
+        history_frames = [frame for _, frame in history]
+
         if self.debug_dir is not None:
-            self._save_debug_plot(path, history, pixel_values, label)
+            self._save_debug_plot(path, history_frames, pixel_values, label)
 
-        history_pixel_values = torch.stack(history)
+        history_pixel_values = torch.stack(history_frames)
+        timestamps = torch.tensor(history_timestamps + [timestamp], dtype=torch.float64)
 
-        return pixel_values, history_pixel_values, torch.tensor(label, dtype=torch.float32)
+        return pixel_values, history_pixel_values, timestamps, torch.tensor(label, dtype=torch.float32)
 
 
 def parse_camera_and_timestamp(filename):
