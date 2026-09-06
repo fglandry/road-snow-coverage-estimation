@@ -20,7 +20,7 @@ from PIL import ImageFile
 from tqdm import tqdm
 from transformers import AutoImageProcessor
 
-from dataset import RoadSnowDataset
+from dataset import RoadSnowDataset, collate_batch
 from model import SnowCoverageRegressor, SnowCoverageEmbeddingRegressor
 from model import load_checkpoint, save_checkpoint
 
@@ -37,9 +37,12 @@ def build_model(args, history_len, pretrained_backbone=None):
     """
     image_processor = AutoImageProcessor.from_pretrained(args.model)
     if args.encoder_only:
-        model = SnowCoverageEmbeddingRegressor(args.model)
+        model = SnowCoverageEmbeddingRegressor(args.model, args.use_segmentation_channel)
     else:
-        model = SnowCoverageRegressor(args.model, history_len, pretrained_backbone=pretrained_backbone)
+        model = SnowCoverageRegressor(
+            args.model, history_len, pretrained_backbone=pretrained_backbone,
+            use_segmentation_channel=args.use_segmentation_channel,
+        )
     return model, image_processor
 
 
@@ -49,8 +52,11 @@ def run_epoch(model, loader, device, optimizer=None):
     total_loss, total_abs_err, n = 0.0, 0.0, 0
 
     with torch.set_grad_enabled(train):
-        for pixel_values, history_pixel_values, timestamps, labels in tqdm(loader, leave=False):
+        for pixel_values, segmentation, segmentation_history, history_pixel_values, timestamps, labels in tqdm(loader, leave=False):
             pixel_values = pixel_values.to(device)
+            segmentation = segmentation.to(device)
+            if segmentation_history is not None:
+                segmentation_history = segmentation_history.to(device)
             history_pixel_values = history_pixel_values.to(device)
             timestamps = timestamps.to(device)
             labels = labels.to(device)
@@ -58,6 +64,8 @@ def run_epoch(model, loader, device, optimizer=None):
                 pixel_values=pixel_values,
                 history_pixel_values=history_pixel_values,
                 timestamps=timestamps,
+                segmentation=segmentation,
+                segmentation_history=segmentation_history,
                 labels=labels,
             )
 
@@ -77,10 +85,18 @@ def train(args, device, model, image_processor):
 
     dataset_dir = Path(args.dataset_dir)
     debug_dir = "debug_samples" if args.debug else None
-    train_set = RoadSnowDataset(dataset_dir / "train", image_processor, args.history_dir, args.history_len, debug_dir)
-    val_set = RoadSnowDataset(dataset_dir / "val", image_processor, args.history_dir, args.history_len)
-    train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers)
-    val_loader = DataLoader(val_set, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
+    train_set = RoadSnowDataset(
+        dataset_dir / "train", image_processor, args.history_dir, args.history_len, debug_dir,
+        mask_pixel_values_with_segmentation=args.mask_pixel_values_with_segmentation,
+        track_loaded_filenames=args.save_loaded_filenames,
+    )
+    val_set = RoadSnowDataset(
+        dataset_dir / "val", image_processor, args.history_dir, args.history_len,
+        mask_pixel_values_with_segmentation=args.mask_pixel_values_with_segmentation,
+        track_loaded_filenames=args.save_loaded_filenames,
+    )
+    train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers, collate_fn=collate_batch)
+    val_loader = DataLoader(val_set, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, collate_fn=collate_batch)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
 
@@ -91,6 +107,9 @@ def train(args, device, model, image_processor):
     for epoch in range(1, args.epochs + 1):
         train_loss, train_mae = run_epoch(model, train_loader, device, optimizer)
         val_loss, val_mae = run_epoch(model, val_loader, device)
+        if args.save_loaded_filenames:
+            train_set.save_loaded_filenames(run_dir, "train")
+            val_set.save_loaded_filenames(run_dir, "val")
         print(
             f"epoch {epoch}/{args.epochs} "
             f"train_loss={train_loss:.4f} train_mae={train_mae:.4f} "
@@ -104,10 +123,10 @@ def train(args, device, model, image_processor):
 
     if best_val_loss == float("inf"):
         print("no checkpoint was saved (val_loss never improved); skipping test evaluation")
-        return
+        return None, run_dir
 
     best_model, _ = load_checkpoint(args, run_dir / "best", device)
-    return best_model
+    return best_model, run_dir
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -121,7 +140,10 @@ def main():
     parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--debug", action="store_true", help="Save a plot of the 10 history frames + current frame for every training sample fetched, to debug_samples/")
+    parser.add_argument("--save-loaded-filenames", action="store_true", help="Accumulate every image filename loaded (as a current or historical frame) for the train/val splits each epoch and for the test split after evaluation, writing each to <run_dir>/loaded_filenames_<split>.txt")
+    parser.add_argument("--mask-pixel-values-with-segmentation", action="store_true", help="Zero out the parts of pixel_values and history_pixel_values that fall outside the segmentation mask before encoding")
     parser.add_argument("--encoder_only", default=False)
+    parser.add_argument("--use-segmentation-channel", action="store_true", help="Feed the segmentation mask as a 4th input channel (alongside RGB) to the backbone(s)")
     parser.add_argument("--test-only-path", default=None)
     parser.add_argument("--pretrained-backbone", \
                         default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260829_130505/best", \
@@ -139,13 +161,20 @@ def main():
 
     if args.test_only_path:
         best_model, _ = load_checkpoint(args, Path(args.test_only_path) / "best", device)
+        run_dir = Path(args.test_only_path)
     else:
-        best_model = train(args, device, model, image_processor)
+        best_model, run_dir = train(args, device, model, image_processor)
 
     dataset_dir = Path(args.dataset_dir)
-    test_set = RoadSnowDataset(dataset_dir / "test", image_processor, args.history_dir, args.history_len)
-    test_loader = DataLoader(test_set, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
+    test_set = RoadSnowDataset(
+        dataset_dir / "test", image_processor, args.history_dir, args.history_len,
+        mask_pixel_values_with_segmentation=args.mask_pixel_values_with_segmentation,
+        track_loaded_filenames=args.save_loaded_filenames,
+    )
+    test_loader = DataLoader(test_set, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, collate_fn=collate_batch)
     test_loss, test_mae = run_epoch(best_model, test_loader, device)
+    if args.save_loaded_filenames:
+        test_set.save_loaded_filenames(run_dir, "test")
     print(f"test_loss={test_loss:.4f} test_mae={test_mae:.4f}")
 
 

@@ -6,3 +6,4 @@ build/
 dataset/
 checkpoints/
 debug_samples/
+dinov3/

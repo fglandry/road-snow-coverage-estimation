@@ -24,6 +24,7 @@ def main():
     parser.add_argument("--encoder-only", action="store_true", help="The checkpoint is a single-frame SnowCoverageEmbeddingRegressor rather than the temporal SnowCoverageRegressor")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument("--mask-pixel-values-with-segmentation", action="store_true", help="Zero out the parts of pixel_values and history_pixel_values that fall outside the segmentation mask before encoding")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -31,7 +32,10 @@ def main():
 
     model, image_processor = load_checkpoint(args, args.checkpoint, device)
 
-    test_set = RoadSnowDataset(Path(args.dataset_dir) / "test", image_processor, args.history_dir, args.history_len)
+    test_set = RoadSnowDataset(
+        Path(args.dataset_dir) / "test", image_processor, args.history_dir, args.history_len,
+        mask_pixel_values_with_segmentation=args.mask_pixel_values_with_segmentation,
+    )
     test_loader = DataLoader(test_set, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
 
     test_loss, test_mae = run_epoch(model, test_loader, device)
