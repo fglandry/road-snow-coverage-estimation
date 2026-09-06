@@ -1,5 +1,6 @@
 import argparse
 import bisect
+import multiprocessing
 from datetime import datetime
 from pathlib import Path
 
@@ -7,6 +8,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 from PIL import Image, ImageFile
@@ -15,6 +17,7 @@ from transformers import AutoImageProcessor
 
 DATASET_DIR = Path(__file__).resolve().parent / "dataset" / "stratified"
 RAW_DATASET_DIR = Path(__file__).resolve().parent / "dataset" / "dataset"
+SEGMENTED_DIR = Path(__file__).resolve().parent / "dataset" / "segmented"
 
 class RoadSnowDataset(Dataset):
     """Images labeled by a `<label>_` filename prefix, regressed as a float.
@@ -24,15 +27,34 @@ class RoadSnowDataset(Dataset):
     timestamp), oldest first, for models that use temporal context.
     """
 
-    def __init__(self, split_dir, image_processor, history_dir=RAW_DATASET_DIR, history_len=10, debug_dir=None):
+    def __init__(
+        self,
+        split_dir,
+        image_processor,
+        history_dir=RAW_DATASET_DIR,
+        history_len=10,
+        debug_dir=None,
+        segmented_dir=SEGMENTED_DIR,
+        mask_pixel_values_with_segmentation=False,
+        track_loaded_filenames=False,
+    ):
         self.image_processor = image_processor
         self.history_dir = Path(history_dir)
         self.history_len = history_len
+        self.segmented_dir = Path(segmented_dir)
+        self.mask_pixel_values_with_segmentation = mask_pixel_values_with_segmentation
         self._camera_index = {}
 
         self.debug_dir = Path(debug_dir) if debug_dir is not None else None
         if self.debug_dir is not None:
             self.debug_dir.mkdir(parents=True, exist_ok=True)
+
+        if track_loaded_filenames:
+            # a Manager dict (rather than a plain set) so filenames accumulate
+            # correctly even when DataLoader workers load samples in subprocesses
+            self.loaded_filenames = multiprocessing.Manager().dict()
+        else:
+            self.loaded_filenames = None
 
         self.paths = []
         for path in sorted(Path(split_dir).iterdir()):
@@ -71,6 +93,22 @@ class RoadSnowDataset(Dataset):
         image = Image.open(path).convert("RGB")
         return self.image_processor(image, return_tensors="pt")["pixel_values"][0]
 
+    def _load_segmentation(self, camera, timestamp, size):
+        """Loads the binary road-snow mask for `camera`/`timestamp`, resized
+        (nearest neighbor, to preserve the binary values) to `size` (H, W).
+        Returns a zero mask if none exists for this frame."""
+        seg_path = self.segmented_dir / camera / f"{camera}_{timestamp}.png"
+        if not seg_path.is_file():
+            raise Exception()
+            return torch.zeros(size, dtype=torch.float32)
+        mask = Image.open(seg_path).convert("L").resize((size[1], size[0]), Image.NEAREST)
+        return torch.from_numpy(np.array(mask)).float() / 255.0
+
+    def _apply_segmentation_mask(self, pixel_values, segmentation):
+        """Zeroes out the parts of `pixel_values` (C, H, W) outside the (H, W)
+        segmentation mask."""
+        return pixel_values * segmentation.unsqueeze(0)
+
     def _unnormalize(self, pixel_values):
         mean = torch.tensor(self.image_processor.image_mean).view(-1, 1, 1)
         std = torch.tensor(self.image_processor.image_std).view(-1, 1, 1)
@@ -94,9 +132,30 @@ class RoadSnowDataset(Dataset):
         plt.close(fig)
         print(f"  debug: saved {out_path}")
 
-    def _history_images(self, camera, timestamp, step=3):
-        """Returns a chronological list of (timestamp, pixel_values) for up to
-        `history_len` frames, each `step` frames apart, before `timestamp`."""
+    def save_loaded_filenames(self, out_dir, split_name):
+        """Writes every image filename loaded so far (as a current or
+        historical frame) to `out_dir/loaded_filenames_<split_name>.txt`, one
+        per line, sorted. Meant to be called once a full epoch (or evaluation
+        pass) has finished iterating over this dataset. `split_name` (e.g.
+        "train", "val", "test") keeps different splits' files from colliding
+        when they share the same `out_dir`."""
+        if self.loaded_filenames is None:
+            return
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / f"loaded_filenames_{split_name}.txt"
+        out_path.write_text("\n".join(sorted(self.loaded_filenames.keys())) + "\n")
+        print(f"  saved {len(self.loaded_filenames)} loaded filenames to {out_path}")
+
+    def _history_images(self, camera, timestamp, step=3, load_segmentation=True):
+        """Returns a chronological list of (timestamp, path, pixel_values,
+        segmentation) for up to `history_len` frames, each `step` frames
+        apart, before `timestamp`. Each frame carries its own segmentation
+        mask (looked up by that frame's own camera/timestamp), since the
+        road-snow mask can vary from frame to frame -- unless
+        `load_segmentation` is False, in which case `segmentation` is always
+        None (skips the mask lookup entirely, e.g. when only filenames are
+        needed and segmentation masks may not exist yet)."""
         entries = self._camera_frames(camera)
         timestamps = [entry[0] for entry in entries]
         end = bisect.bisect_left(timestamps, timestamp)
@@ -106,7 +165,12 @@ class RoadSnowDataset(Dataset):
         while i >= 0 and len(history) < self.history_len:
             frame_timestamp, frame_path = entries[i]
             try:
-                history.append((frame_timestamp, self._load_image(frame_path)))
+                frame_pixel_values = self._load_image(frame_path)
+                frame_segmentation = (
+                    self._load_segmentation(camera, frame_timestamp, frame_pixel_values.shape[-2:])
+                    if load_segmentation else None
+                )
+                history.append((frame_timestamp, frame_path, frame_pixel_values, frame_segmentation))
             except Exception as e:
                 print(f"  skipping unreadable history image {frame_path}: {e}")
             i -= step
@@ -119,23 +183,66 @@ class RoadSnowDataset(Dataset):
         camera, timestamp = parse_camera_and_timestamp(path.name)
 
         pixel_values = self._load_image(path)
+        segmentation = self._load_segmentation(camera, timestamp, pixel_values.shape[-2:])
 
-        history = self._history_images(camera, timestamp)
+        # --save-loaded-filenames only needs filenames, not the (potentially
+        # missing, and expensive to load) per-frame history masks, unless
+        # they're also needed to mask pixel_values
+        needs_segmentation_history = self.mask_pixel_values_with_segmentation or self.loaded_filenames is None
+
+        history = self._history_images(camera, timestamp, load_segmentation=needs_segmentation_history)
         if not history:
-            history = [(timestamp, pixel_values)]
+            history = [(timestamp, path, pixel_values, segmentation if needs_segmentation_history else None)]
         while len(history) < self.history_len:
             history.insert(0, history[0])
 
-        history_timestamps = [t for t, _ in history]
-        history_frames = [frame for _, frame in history]
+        history_timestamps = [t for t, _, _, _ in history]
+        history_frames = [frame for _, _, frame, _ in history]
+        history_segmentations = [seg for _, _, _, seg in history]
+
+        if self.mask_pixel_values_with_segmentation:
+            pixel_values = self._apply_segmentation_mask(pixel_values, segmentation)
+            history_frames = [
+                self._apply_segmentation_mask(frame, seg)
+                for frame, seg in zip(history_frames, history_segmentations)
+            ]
+
+        if self.loaded_filenames is not None:
+            self.loaded_filenames[path.name] = True
+            for _, frame_path, _, _ in history:
+                self.loaded_filenames[frame_path.name] = True
 
         if self.debug_dir is not None:
             self._save_debug_plot(path, history_frames, pixel_values, label)
 
         history_pixel_values = torch.stack(history_frames)
+        segmentation_history = torch.stack(history_segmentations) if needs_segmentation_history else None
         timestamps = torch.tensor(history_timestamps + [timestamp], dtype=torch.float64)
 
-        return pixel_values, history_pixel_values, timestamps, torch.tensor(label, dtype=torch.float32)
+        return (
+            pixel_values,
+            segmentation,
+            segmentation_history,
+            history_pixel_values,
+            timestamps,
+            torch.tensor(label, dtype=torch.float32),
+        )
+
+
+def collate_batch(batch):
+    """Like torch's default DataLoader collate, but tolerates `segmentation_history`
+    being None for every sample in the batch (see RoadSnowDataset.__getitem__ with
+    track_loaded_filenames on) -- torch's default_collate can't stack a batch of
+    Nones, so that field is instead passed through as a single None."""
+    pixel_values, segmentation, segmentation_history, history_pixel_values, timestamps, labels = zip(*batch)
+    return (
+        torch.stack(pixel_values),
+        torch.stack(segmentation),
+        None if segmentation_history[0] is None else torch.stack(segmentation_history),
+        torch.stack(history_pixel_values),
+        torch.stack(timestamps),
+        torch.stack(labels),
+    )
 
 
 def parse_camera_and_timestamp(filename):

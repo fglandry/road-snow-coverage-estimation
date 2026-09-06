@@ -9,13 +9,53 @@ from transformers import AutoImageProcessor, AutoModel
 
 from time_embeddings import TimeEmbedding
 
+def expand_patch_embedding_for_segmentation(backbone, backbone_name):
+    """Expands `backbone`'s patch-embedding Conv2d from 3 (RGB) to 4 (RGB +
+    segmentation) input channels in place, so the segmentation mask can be
+    passed in as a 4th pixel_values channel. The new channel's weights start
+    as the mean of the RGB channel weights, so the layer initially produces
+    roughly the same output as the pretrained 3-channel one."""
+    for name, module in backbone.named_modules():
+        if isinstance(module, nn.Conv2d) and module.in_channels == 3:
+            parent_name, _, attr_name = name.rpartition(".")
+            parent = backbone.get_submodule(parent_name) if parent_name else backbone
+
+            new_conv = nn.Conv2d(
+                in_channels=4,
+                out_channels=module.out_channels,
+                kernel_size=module.kernel_size,
+                stride=module.stride,
+                padding=module.padding,
+                bias=module.bias is not None,
+            )
+            with torch.no_grad():
+                new_conv.weight[:, :3] = module.weight
+                new_conv.weight[:, 3:] = module.weight.mean(dim=1, keepdim=True)
+                if module.bias is not None:
+                    new_conv.bias.copy_(module.bias)
+            setattr(parent, attr_name, new_conv)
+
+            # some backbones (ViT, DeiT, Swin, ...) validate the channel
+            # count against a `num_channels` attribute/config separately
+            # from the conv layer itself
+            if hasattr(parent, "num_channels"):
+                parent.num_channels = 4
+            if hasattr(backbone.config, "num_channels"):
+                backbone.config.num_channels = 4
+            return
+    raise ValueError(f"Could not find a 3-channel input Conv2d layer in {backbone_name} to expand for the segmentation channel")
+
 class SnowCoverageEmbeddingRegressor(nn.Module):
     """Regression head on top of a Hugging Face vision backbone."""
 
-    def __init__(self, backbone_name):
+    def __init__(self, backbone_name, use_segmentation_channel=False):
         super().__init__()
         self.backbone_name = backbone_name
+        self.use_segmentation_channel = use_segmentation_channel
         self.backbone = AutoModel.from_pretrained(backbone_name)
+
+        if use_segmentation_channel:
+            expand_patch_embedding_for_segmentation(self.backbone, self.backbone_name)
 
         # build regressor
         if hasattr(self.backbone.config, "hidden_size"):
@@ -24,7 +64,11 @@ class SnowCoverageEmbeddingRegressor(nn.Module):
             hidden_size = self.backbone.config.hidden_sizes[-1]
             self.regressor = nn.Linear(hidden_size, 1)
 
-    def forward(self, pixel_values, labels=None, **kwargs):
+    def forward(self, pixel_values, history_pixel_values, timestamps, segmentation,
+                labels=None,
+                **kwargs):
+        if self.use_segmentation_channel:
+            pixel_values = torch.cat([pixel_values, segmentation.unsqueeze(1)], dim=1)
         outputs = self.backbone(pixel_values=pixel_values)
         pooled = outputs.pooler_output
         if pooled is None:
@@ -45,15 +89,23 @@ class SnowCoverageRegressor(nn.Module):
     frame is more recent) before regressing off the current frame's output.
     """
 
-    def __init__(self, backbone_name, history_len, num_heads=8, num_layers=2, pretrained_backbone=None):
+    def __init__(self, backbone_name, history_len, num_heads=8, num_layers=2, pretrained_backbone=None, use_segmentation_channel=False):
         super().__init__()
         self.backbone_name = backbone_name
         self.history_len = history_len
+        self.use_segmentation_channel = use_segmentation_channel
         self.backbone = AutoModel.from_pretrained(backbone_name)
+        self.segmentation_backbone = AutoModel.from_pretrained(backbone_name)
+
+        if use_segmentation_channel:
+            expand_patch_embedding_for_segmentation(self.backbone, self.backbone_name)
 
         if pretrained_backbone is not None:
             self.backbone.load_state_dict(load_backbone_state_dict(pretrained_backbone))
             print(f"Loaded pretrained backbone weights from {pretrained_backbone}")
+
+        if pretrained_backbone is not None:
+            # frozen last, so it applies to the final (possibly 4-channel) backbone
             for param in self.backbone.parameters():
                 param.requires_grad = False
 
@@ -64,6 +116,7 @@ class SnowCoverageRegressor(nn.Module):
 
         self.position_embedding = nn.Parameter(torch.zeros(history_len + 1, hidden_size))
         self.time_embedding = TimeEmbedding(hidden_size)
+        self.segmentation_position_embedding = nn.Parameter(torch.zeros(hidden_size))
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=hidden_size,
             nhead=num_heads,
@@ -80,12 +133,35 @@ class SnowCoverageRegressor(nn.Module):
             pooled = outputs.last_hidden_state[:, 0]
         return pooled.flatten(1)
 
-    def forward(self, pixel_values, history_pixel_values, timestamps, labels=None):
+    def _encode_segmentation(self, segmentation):
+        """Encodes the (batch, H, W) binary road-snow mask with a separate
+        backbone (same architecture as `self.backbone`, independent weights),
+        replicated to 3 channels to match its expected input."""
+        pixel_values = segmentation.unsqueeze(1).repeat(1, 3, 1, 1)
+        outputs = self.segmentation_backbone(pixel_values=pixel_values)
+        pooled = outputs.pooler_output
+        if pooled is None:
+            pooled = outputs.last_hidden_state[:, 0]
+        return pooled.flatten(1)
+
+    def forward(self, pixel_values, history_pixel_values, timestamps, segmentation, segmentation_history=None,
+                labels=None,
+                add_segmentation_to_sequence=False):
+
+        if self.use_segmentation_channel:
+            # each frame (current and historical) is concatenated with its own
+            # segmentation mask, since the road-snow mask can vary over time
+            pixel_values = torch.cat([pixel_values, segmentation.unsqueeze(1)], dim=1)  # (batch, 4, H, W)
+            history_pixel_values = torch.cat(
+                [history_pixel_values, segmentation_history.unsqueeze(2)], dim=2
+            )  # (batch, history_len, 4, H, W)
+
         history_len = history_pixel_values.shape[1]
 
         embeddings = []
         for t in range(history_len):
             embeddings.append(self._encode(history_pixel_values[:, t]))
+        current_idx = len(embeddings)
         embeddings.append(self._encode(pixel_values))
 
         sequence = torch.stack(embeddings, dim=1)  # (batch, history_len + 1, hidden_size)
@@ -95,9 +171,17 @@ class SnowCoverageRegressor(nn.Module):
         time_emb = self.time_embedding(relative_timestamps.unsqueeze(-1))
 
         sequence = sequence + time_emb # + self.position_embedding
+
+        if add_segmentation_to_sequence:
+            # the segmentation mask isn't part of the temporal sequence, so it gets
+            # its own (non-temporal) learned positional embedding instead of a time one
+            segmentation_embedding = self._encode_segmentation(segmentation)
+            segmentation_embedding = segmentation_embedding + self.segmentation_position_embedding
+            sequence = torch.cat([sequence, segmentation_embedding.unsqueeze(1)], dim=1)
+
         encoded = self.temporal_encoder(sequence)
 
-        current_embedding = encoded[:, -1]
+        current_embedding = encoded[:, current_idx]
         preds = self.regressor(current_embedding).squeeze(-1)
 
         loss = None
@@ -123,6 +207,7 @@ def save_checkpoint(model, image_processor, path):
     checkpoint = {
         "backbone_name": model.backbone_name,
         "history_len": model.history_len if hasattr(model, "history_len") else 0,
+        "use_segmentation_channel": getattr(model, "use_segmentation_channel", False),
         "state_dict": model.state_dict(),
     }
     torch.save(checkpoint, path / "model.pt")
@@ -134,9 +219,12 @@ def load_checkpoint(args, path, device):
     path = Path(path)
     checkpoint = torch.load(path / "model.pt", map_location=device, weights_only=True)
     if args.encoder_only:
-        model = SnowCoverageEmbeddingRegressor(checkpoint["backbone_name"])
+        model = SnowCoverageEmbeddingRegressor(checkpoint["backbone_name"], checkpoint.get("use_segmentation_channel", False))
     else:
-        model = SnowCoverageRegressor(checkpoint["backbone_name"], checkpoint["history_len"])
+        model = SnowCoverageRegressor(
+            checkpoint["backbone_name"], checkpoint["history_len"],
+            use_segmentation_channel=checkpoint.get("use_segmentation_channel", False),
+        )
     model.load_state_dict(checkpoint["state_dict"])
     model.to(device)
     image_processor = AutoImageProcessor.from_pretrained(path)
