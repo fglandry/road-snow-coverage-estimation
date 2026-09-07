@@ -42,11 +42,12 @@ def build_model(args, history_len, pretrained_backbone=None):
         model = SnowCoverageRegressor(
             args.model, history_len, pretrained_backbone=pretrained_backbone,
             use_segmentation_channel=args.use_segmentation_channel,
+            pretrained_segmentation_backbone=args.pretrained_segmentation_backbone,
         )
     return model, image_processor
 
 
-def run_epoch(model, loader, device, optimizer=None):
+def run_epoch(model, loader, device, optimizer=None, add_segmentation_to_sequence=False, add_segmentation_history_to_sequence=False):
     train = optimizer is not None
     model.train(train)
     total_loss, total_abs_err, n = 0.0, 0.0, 0
@@ -67,6 +68,8 @@ def run_epoch(model, loader, device, optimizer=None):
                 segmentation=segmentation,
                 segmentation_history=segmentation_history,
                 labels=labels,
+                add_segmentation_to_sequence=add_segmentation_to_sequence,
+                add_segmentation_history_to_sequence=add_segmentation_history_to_sequence,
             )
 
             if train:
@@ -105,8 +108,16 @@ def train(args, device, model, image_processor):
     best_val_loss = float("inf")
 
     for epoch in range(1, args.epochs + 1):
-        train_loss, train_mae = run_epoch(model, train_loader, device, optimizer)
-        val_loss, val_mae = run_epoch(model, val_loader, device)
+        train_loss, train_mae = run_epoch(
+            model, train_loader, device, optimizer,
+            add_segmentation_to_sequence=args.add_segmentation_to_sequence,
+            add_segmentation_history_to_sequence=args.add_segmentation_history_to_sequence,
+        )
+        val_loss, val_mae = run_epoch(
+            model, val_loader, device,
+            add_segmentation_to_sequence=args.add_segmentation_to_sequence,
+            add_segmentation_history_to_sequence=args.add_segmentation_history_to_sequence,
+        )
         if args.save_loaded_filenames:
             train_set.save_loaded_filenames(run_dir, "train")
             val_set.save_loaded_filenames(run_dir, "val")
@@ -133,9 +144,9 @@ def main():
     parser.add_argument("--model", default="google/vit-base-patch16-224-in21k", help="Hugging Face model checkpoint")
     parser.add_argument("--dataset-dir", default=str(DATASET_DIR), help="Directory containing train/val/test subfolders")
     parser.add_argument("--history-dir", default=str(RAW_DATASET_DIR), help="Directory of per-camera subfolders holding every raw frame, for historical context")
-    parser.add_argument("--history-len", type=int, default=15, help="Number of past frames to feed the model alongside the current one")
+    parser.add_argument("--history-len", type=int, default=7, help="Number of past frames to feed the model alongside the current one")
     parser.add_argument("--output-dir", default="checkpoints", help="Where to save the best checkpoint")
-    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--num-workers", type=int, default=4)
@@ -144,10 +155,15 @@ def main():
     parser.add_argument("--mask-pixel-values-with-segmentation", action="store_true", help="Zero out the parts of pixel_values and history_pixel_values that fall outside the segmentation mask before encoding")
     parser.add_argument("--encoder_only", default=False)
     parser.add_argument("--use-segmentation-channel", action="store_true", help="Feed the segmentation mask as a 4th input channel (alongside RGB) to the backbone(s)")
+    parser.add_argument("--add-segmentation-to-sequence", action="store_true", help="Encode the current frame's segmentation mask (via the separate segmentation_backbone) and append it as an extra, non-temporal token in the transformer sequence")
+    parser.add_argument("--add-segmentation-history-to-sequence", action="store_true", help="Encode every historical frame's segmentation mask (via segmentation_backbone) and append them as extra sequence tokens, with their own time embedding instance")
     parser.add_argument("--test-only-path", default=None)
     parser.add_argument("--pretrained-backbone", \
                         default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260829_130505/best", \
                         help="Path to a checkpoint dir under checkpoints/ (e.g. checkpoints/<run>/best) whose backbone weights (from a SnowCoverageBasicRegressor or SnowCoverageRegressor run) should initialize this model's backbone")
+    parser.add_argument("--pretrained-segmentation-backbone", 
+                        default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260905_134326_segmented/best",
+                        help="Path to a checkpoint dir under checkpoints/ (e.g. checkpoints/<run>/best) whose backbone weights should initialize this model's segmentation_backbone (used to encode segmentation masks); frozen after loading, like --pretrained-backbone")
     args = parser.parse_args()
 
     if args.encoder_only:
@@ -172,7 +188,11 @@ def main():
         track_loaded_filenames=args.save_loaded_filenames,
     )
     test_loader = DataLoader(test_set, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, collate_fn=collate_batch)
-    test_loss, test_mae = run_epoch(best_model, test_loader, device)
+    test_loss, test_mae = run_epoch(
+        best_model, test_loader, device,
+        add_segmentation_to_sequence=args.add_segmentation_to_sequence,
+        add_segmentation_history_to_sequence=args.add_segmentation_history_to_sequence,
+    )
     if args.save_loaded_filenames:
         test_set.save_loaded_filenames(run_dir, "test")
     print(f"test_loss={test_loss:.4f} test_mae={test_mae:.4f}")
