@@ -173,6 +173,7 @@ class RoadSnowDataset(Dataset):
                 history.append((frame_timestamp, frame_path, frame_pixel_values, frame_segmentation))
             except Exception as e:
                 print(f"  skipping unreadable history image {frame_path}: {e}")
+            #step = step * 2
             i -= step
         history.reverse()
         return history
