@@ -128,31 +128,40 @@ class SnowCoverageRegressor(nn.Module):
     def forward(self, pixel_values, history_pixel_values, timestamps, segmentation, segmentation_history=None,
                 labels=None,
                 add_segmentation_to_sequence=False,
-                add_segmentation_history_to_sequence=False):
+                add_segmentation_history_to_sequence=False,
+                segmentation_history_downsample_ratio=1,
+                skip_history_pixel_values=False):
+
+        # history_len is derived from timestamps (not history_pixel_values) so it
+        # stays meaningful even when skip_history_pixel_values discards the RGB
+        # history entirely -- segmentation_history still needs it below
+        history_len = timestamps.shape[1] - 1
 
         if self.use_segmentation_channel:
             # each frame (current and historical) is concatenated with its own
             # segmentation mask, since the road-snow mask can vary over time
             pixel_values = torch.cat([pixel_values, segmentation.unsqueeze(1)], dim=1)  # (batch, 4, H, W)
-            history_pixel_values = torch.cat(
-                [history_pixel_values, segmentation_history.unsqueeze(2)], dim=2
-            )  # (batch, history_len, 4, H, W)
-
-        history_len = history_pixel_values.shape[1]
+            if not skip_history_pixel_values:
+                history_pixel_values = torch.cat(
+                    [history_pixel_values, segmentation_history.unsqueeze(2)], dim=2
+                )  # (batch, history_len, 4, H, W)
 
         embeddings = []
-        for t in range(history_len):
-            embeddings.append(self._encode(history_pixel_values[:, t]))
+        if not skip_history_pixel_values:
+            for t in range(history_len):
+                embeddings.append(self._encode(history_pixel_values[:, t]))
         current_idx = len(embeddings)
         embeddings.append(self._encode(pixel_values))
 
-        sequence = torch.stack(embeddings, dim=1)  # (batch, history_len + 1, hidden_size)
+        sequence = torch.stack(embeddings, dim=1)  # (batch, current_idx + 1, hidden_size)
 
         # relative to the oldest frame, computed in double precision since raw
         relative_timestamps = (timestamps - timestamps[:, -1:]).float()
-        time_emb = self.time_embedding(relative_timestamps.unsqueeze(-1))
+        time_emb = self.time_embedding(relative_timestamps.unsqueeze(-1))  # (batch, history_len + 1, hidden_size)
 
-        sequence = sequence + time_emb # + self.position_embedding
+        # when history is skipped, only the current frame's (relative timestamp
+        # 0) time embedding applies to `sequence`, which now holds just that token
+        sequence = sequence + (time_emb[:, -1:] if skip_history_pixel_values else time_emb)
 
         if add_segmentation_to_sequence:
             # the segmentation mask isn't part of the temporal sequence, so it gets
@@ -168,9 +177,17 @@ class SnowCoverageRegressor(nn.Module):
             # an identical, directly comparable time code, plus a learned
             # modality vector so the model can still tell this sequence apart
             # from the RGB one
-            segmentation_history_embeddings = self._encode_segmentation_history(segmentation_history)
+
+            # only encode every segmentation_history_downsample_ratio-th historical
+            # mask (anchored at the most recent one) -- RGB history_len is unaffected,
+            # only the number of segmentation tokens added to the sequence shrinks
+            keep_indices = downsample_indices(segmentation_history.shape[1], segmentation_history_downsample_ratio, segmentation_history.device)
+            downsampled_segmentation_history = segmentation_history[:, keep_indices]
+            downsampled_time_emb = time_emb[:, :history_len][:, keep_indices]
+
+            segmentation_history_embeddings = self._encode_segmentation_history(downsampled_segmentation_history)
             segmentation_history_embeddings = (
-                segmentation_history_embeddings + time_emb[:, :history_len] + self.segmentation_history_modality_embedding
+                segmentation_history_embeddings + downsampled_time_emb + self.segmentation_history_modality_embedding
             )
 
             # also include the current frame's segmentation mask, with the same
@@ -273,3 +290,13 @@ def load_checkpoint(args, path, device):
     model.to(device)
     image_processor = AutoImageProcessor.from_pretrained(path)
     return model, image_processor
+
+
+def downsample_indices(length, ratio, device=None):
+    """Indices (increasing, i.e. chronological) keeping every `ratio`-th
+    element of a length-`length` sequence, anchored at the most recent
+    element (the last index) and stepping backward -- e.g. length=15, ratio=4
+    -> [2, 6, 10, 14]. `ratio` <= 1 keeps every index."""
+    if ratio <= 1:
+        return torch.arange(length, device=device)
+    return torch.arange(length - 1, -1, -ratio, device=device).flip(0)
