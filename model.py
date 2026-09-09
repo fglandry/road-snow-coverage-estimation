@@ -54,13 +54,14 @@ class SnowCoverageRegressor(nn.Module):
     frame is more recent) before regressing off the current frame's output.
     """
 
-    def __init__(self, backbone_name, history_len, num_heads=8, num_layers=2, pretrained_backbone=None, use_segmentation_channel=False, pretrained_segmentation_backbone=None):
+    def __init__(self, backbone_name, history_len, num_heads=8, num_layers=2, pretrained_backbone=None, use_segmentation_channel=False, pretrained_segmentation_backbone=None, dropout=0.0):
         super().__init__()
         self.backbone_name = backbone_name
         self.history_len = history_len
         self.use_segmentation_channel = use_segmentation_channel
         self.backbone = AutoModel.from_pretrained(backbone_name)
         self.segmentation_backbone = AutoModel.from_pretrained(backbone_name)
+        self.dropout = dropout
 
         if use_segmentation_channel:
             expand_patch_embedding_for_segmentation(self.backbone, self.backbone_name)
@@ -90,10 +91,32 @@ class SnowCoverageRegressor(nn.Module):
         # this modality vector is what lets the model tell the segmentation-history
         # sequence apart from the RGB one
         self.segmentation_history_modality_embedding = nn.Parameter(torch.zeros(hidden_size))
+
+        # dropout=0 means no projection at all (not just a no-op Dropout), so
+        # these submodules are only created when there's actually a use for them;
+        # `dropout` is persisted through save/load_checkpoint so a reload always
+        # reconstructs the same architecture (with or without proj) as training used
+        self.use_proj = dropout > 0
+        if self.use_proj:
+            # applied after the RGB backbone's pooled output (_encode), independent
+            # weights from segmentation_proj since the two backbones' features come
+            # from different distributions
+            self.proj = nn.Sequential(
+                nn.Linear(hidden_size, hidden_size),
+                nn.LayerNorm(hidden_size),
+                nn.Dropout(dropout),
+            )
+            # same, but after the segmentation backbone's pooled output (_encode_segmentation)
+            self.segmentation_proj = nn.Sequential(
+                nn.Linear(hidden_size, hidden_size),
+                nn.LayerNorm(hidden_size),
+                nn.Dropout(dropout),
+            )
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=hidden_size,
             nhead=num_heads,
             dim_feedforward=hidden_size * 4,
+            #dropout=dropout,
             batch_first=True,
         )
         self.temporal_encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
@@ -104,7 +127,8 @@ class SnowCoverageRegressor(nn.Module):
         pooled = outputs.pooler_output
         if pooled is None:
             pooled = outputs.last_hidden_state[:, 0]
-        return pooled.flatten(1)
+        pooled = pooled.flatten(1)
+        return self.proj(pooled) if self.use_proj else pooled
 
     def _encode_segmentation(self, segmentation):
         """Encodes the (batch, H, W) binary road-snow mask with a separate
@@ -115,7 +139,8 @@ class SnowCoverageRegressor(nn.Module):
         pooled = outputs.pooler_output
         if pooled is None:
             pooled = outputs.last_hidden_state[:, 0]
-        return pooled.flatten(1)
+        pooled = pooled.flatten(1)
+        return self.segmentation_proj(pooled) if self.use_proj else pooled
 
     def _encode_segmentation_history(self, segmentation_history):
         """Encodes each frame of the (batch, history_len, H, W) historical
@@ -128,31 +153,40 @@ class SnowCoverageRegressor(nn.Module):
     def forward(self, pixel_values, history_pixel_values, timestamps, segmentation, segmentation_history=None,
                 labels=None,
                 add_segmentation_to_sequence=False,
-                add_segmentation_history_to_sequence=False):
+                add_segmentation_history_to_sequence=False,
+                segmentation_history_downsample_ratio=1,
+                skip_history_pixel_values=False):
+
+        # history_len is derived from timestamps (not history_pixel_values) so it
+        # stays meaningful even when skip_history_pixel_values discards the RGB
+        # history entirely -- segmentation_history still needs it below
+        history_len = timestamps.shape[1] - 1
 
         if self.use_segmentation_channel:
             # each frame (current and historical) is concatenated with its own
             # segmentation mask, since the road-snow mask can vary over time
             pixel_values = torch.cat([pixel_values, segmentation.unsqueeze(1)], dim=1)  # (batch, 4, H, W)
-            history_pixel_values = torch.cat(
-                [history_pixel_values, segmentation_history.unsqueeze(2)], dim=2
-            )  # (batch, history_len, 4, H, W)
-
-        history_len = history_pixel_values.shape[1]
+            if not skip_history_pixel_values:
+                history_pixel_values = torch.cat(
+                    [history_pixel_values, segmentation_history.unsqueeze(2)], dim=2
+                )  # (batch, history_len, 4, H, W)
 
         embeddings = []
-        for t in range(history_len):
-            embeddings.append(self._encode(history_pixel_values[:, t]))
+        if not skip_history_pixel_values:
+            for t in range(history_len):
+                embeddings.append(self._encode(history_pixel_values[:, t]))
         current_idx = len(embeddings)
         embeddings.append(self._encode(pixel_values))
 
-        sequence = torch.stack(embeddings, dim=1)  # (batch, history_len + 1, hidden_size)
+        sequence = torch.stack(embeddings, dim=1)  # (batch, current_idx + 1, hidden_size)
 
         # relative to the oldest frame, computed in double precision since raw
         relative_timestamps = (timestamps - timestamps[:, -1:]).float()
-        time_emb = self.time_embedding(relative_timestamps.unsqueeze(-1))
+        time_emb = self.time_embedding(relative_timestamps.unsqueeze(-1))  # (batch, history_len + 1, hidden_size)
 
-        sequence = sequence + time_emb # + self.position_embedding
+        # when history is skipped, only the current frame's (relative timestamp
+        # 0) time embedding applies to `sequence`, which now holds just that token
+        sequence = sequence + (time_emb[:, -1:] if skip_history_pixel_values else time_emb)
 
         if add_segmentation_to_sequence:
             # the segmentation mask isn't part of the temporal sequence, so it gets
@@ -168,9 +202,17 @@ class SnowCoverageRegressor(nn.Module):
             # an identical, directly comparable time code, plus a learned
             # modality vector so the model can still tell this sequence apart
             # from the RGB one
-            segmentation_history_embeddings = self._encode_segmentation_history(segmentation_history)
+
+            # only encode every segmentation_history_downsample_ratio-th historical
+            # mask (anchored at the most recent one) -- RGB history_len is unaffected,
+            # only the number of segmentation tokens added to the sequence shrinks
+            keep_indices = downsample_indices(segmentation_history.shape[1], segmentation_history_downsample_ratio, segmentation_history.device)
+            downsampled_segmentation_history = segmentation_history[:, keep_indices]
+            downsampled_time_emb = time_emb[:, :history_len][:, keep_indices]
+
+            segmentation_history_embeddings = self._encode_segmentation_history(downsampled_segmentation_history)
             segmentation_history_embeddings = (
-                segmentation_history_embeddings + time_emb[:, :history_len] + self.segmentation_history_modality_embedding
+                segmentation_history_embeddings + downsampled_time_emb + self.segmentation_history_modality_embedding
             )
 
             # also include the current frame's segmentation mask, with the same
@@ -193,6 +235,7 @@ class SnowCoverageRegressor(nn.Module):
         loss = None
         if labels is not None:
             loss = F.mse_loss(preds, labels)
+            #loss = F.huber_loss(preds, labels, delta=1.0)
         return loss, preds
 
 
@@ -252,6 +295,7 @@ def save_checkpoint(model, image_processor, path):
         "backbone_name": model.backbone_name,
         "history_len": model.history_len if hasattr(model, "history_len") else 0,
         "use_segmentation_channel": getattr(model, "use_segmentation_channel", False),
+        "dropout": getattr(model, "dropout", 0.0),
         "state_dict": model.state_dict(),
     }
     torch.save(checkpoint, path / "model.pt")
@@ -268,8 +312,19 @@ def load_checkpoint(args, path, device):
         model = SnowCoverageRegressor(
             checkpoint["backbone_name"], checkpoint["history_len"],
             use_segmentation_channel=checkpoint.get("use_segmentation_channel", False),
+            dropout=checkpoint.get("dropout", 0.0),
         )
     model.load_state_dict(checkpoint["state_dict"])
     model.to(device)
     image_processor = AutoImageProcessor.from_pretrained(path)
     return model, image_processor
+
+
+def downsample_indices(length, ratio, device=None):
+    """Indices (increasing, i.e. chronological) keeping every `ratio`-th
+    element of a length-`length` sequence, anchored at the most recent
+    element (the last index) and stepping backward -- e.g. length=15, ratio=4
+    -> [2, 6, 10, 14]. `ratio` <= 1 keeps every index."""
+    if ratio <= 1:
+        return torch.arange(length, device=device)
+    return torch.arange(length - 1, -1, -ratio, device=device).flip(0)

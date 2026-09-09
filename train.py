@@ -23,6 +23,7 @@ from transformers import AutoImageProcessor
 from dataset import RoadSnowDataset, collate_batch
 from model import SnowCoverageRegressor, SnowCoverageEmbeddingRegressor
 from model import load_checkpoint, save_checkpoint
+from utils.attention_viz import visualize_temporal_attention
 
 DATASET_DIR = Path(__file__).resolve().parent / "dataset" / "stratified"
 RAW_DATASET_DIR = Path(__file__).resolve().parent / "dataset" / "dataset"
@@ -43,11 +44,12 @@ def build_model(args, history_len, pretrained_backbone=None):
             args.model, history_len, pretrained_backbone=pretrained_backbone,
             use_segmentation_channel=args.use_segmentation_channel,
             pretrained_segmentation_backbone=args.pretrained_segmentation_backbone,
+            dropout=args.dropout,
         )
     return model, image_processor
 
 
-def run_epoch(model, loader, device, optimizer=None, add_segmentation_to_sequence=False, add_segmentation_history_to_sequence=False):
+def run_epoch(model, loader, device, optimizer=None, add_segmentation_to_sequence=False, add_segmentation_history_to_sequence=False, segmentation_history_downsample_ratio=1, skip_history_pixel_values=False):
     train = optimizer is not None
     model.train(train)
     total_loss, total_abs_err, n = 0.0, 0.0, 0
@@ -70,6 +72,8 @@ def run_epoch(model, loader, device, optimizer=None, add_segmentation_to_sequenc
                 labels=labels,
                 add_segmentation_to_sequence=add_segmentation_to_sequence,
                 add_segmentation_history_to_sequence=add_segmentation_history_to_sequence,
+                segmentation_history_downsample_ratio=segmentation_history_downsample_ratio,
+                skip_history_pixel_values=skip_history_pixel_values,
             )
 
             if train:
@@ -92,6 +96,7 @@ def train(args, device, model, image_processor):
         dataset_dir / "train", image_processor, args.history_dir, args.history_len, debug_dir,
         mask_pixel_values_with_segmentation=args.mask_pixel_values_with_segmentation,
         track_loaded_filenames=args.save_loaded_filenames,
+        augment=args.augment,
     )
     val_set = RoadSnowDataset(
         dataset_dir / "val", image_processor, args.history_dir, args.history_len,
@@ -101,7 +106,11 @@ def train(args, device, model, image_processor):
     train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers, collate_fn=collate_batch)
     val_loader = DataLoader(val_set, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, collate_fn=collate_batch)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    optimizer = torch.optim.AdamW(
+        model.parameters(), 
+        lr=args.lr,
+        weight_decay=1e-4
+    )
 
     run_dir = Path(args.output_dir) / datetime.now().strftime("%Y%m%d_%H%M%S")
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -112,11 +121,15 @@ def train(args, device, model, image_processor):
             model, train_loader, device, optimizer,
             add_segmentation_to_sequence=args.add_segmentation_to_sequence,
             add_segmentation_history_to_sequence=args.add_segmentation_history_to_sequence,
+            segmentation_history_downsample_ratio=args.segmentation_history_downsample_ratio,
+            skip_history_pixel_values=args.skip_history_pixel_values,
         )
         val_loss, val_mae = run_epoch(
             model, val_loader, device,
             add_segmentation_to_sequence=args.add_segmentation_to_sequence,
             add_segmentation_history_to_sequence=args.add_segmentation_history_to_sequence,
+            segmentation_history_downsample_ratio=args.segmentation_history_downsample_ratio,
+            skip_history_pixel_values=args.skip_history_pixel_values,
         )
         if args.save_loaded_filenames:
             train_set.save_loaded_filenames(run_dir, "train")
@@ -132,6 +145,10 @@ def train(args, device, model, image_processor):
             save_checkpoint(model, image_processor, run_dir / "best")
             print(f"  saved new best checkpoint (val_loss={val_loss:.4f})")
 
+        if args.save_every_epoch:
+            save_checkpoint(model, image_processor, run_dir / f"epoch_{epoch}")
+            print(f"  saved epoch {epoch} checkpoint")
+
     if best_val_loss == float("inf"):
         print("no checkpoint was saved (val_loss never improved); skipping test evaluation")
         return None, run_dir
@@ -145,18 +162,23 @@ def main():
     parser.add_argument("--dataset-dir", default=str(DATASET_DIR), help="Directory containing train/val/test subfolders")
     parser.add_argument("--history-dir", default=str(RAW_DATASET_DIR), help="Directory of per-camera subfolders holding every raw frame, for historical context")
     parser.add_argument("--history-len", type=int, default=7, help="Number of past frames to feed the model alongside the current one")
-    parser.add_argument("--output-dir", default="checkpoints", help="Where to save the best checkpoint")
+    parser.add_argument("--output-dir", default="checkpoints", help="Where to save checkpoints (best, and per-epoch if --save-every-epoch)")
+    parser.add_argument("--save-every-epoch", action="store_true", help="In addition to the best checkpoint, save one at the end of every epoch to <run_dir>/epoch_<N>")
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=5e-5)
+    parser.add_argument("--dropout", type=float, default=0.0, help="Dropout probability used in temporal_encoder and the post-backbone projection layers (proj, applied after _encode; segmentation_proj, applied after _encode_segmentation)")
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--debug", action="store_true", help="Save a plot of the 10 history frames + current frame for every training sample fetched, to debug_samples/")
+    parser.add_argument("--augment", action="store_true", help="Apply random data augmentation (horizontal flip, color jitter, small rotation) to pixel_values and history_pixel_values on the train split only; never applied to segmentation or segmentation_history")
     parser.add_argument("--save-loaded-filenames", action="store_true", help="Accumulate every image filename loaded (as a current or historical frame) for the train/val splits each epoch and for the test split after evaluation, writing each to <run_dir>/loaded_filenames_<split>.txt")
     parser.add_argument("--mask-pixel-values-with-segmentation", action="store_true", help="Zero out the parts of pixel_values and history_pixel_values that fall outside the segmentation mask before encoding")
-    parser.add_argument("--encoder_only", default=False)
+    parser.add_argument("--encoder-only", default=False)
     parser.add_argument("--use-segmentation-channel", action="store_true", help="Feed the segmentation mask as a 4th input channel (alongside RGB) to the backbone(s)")
     parser.add_argument("--add-segmentation-to-sequence", action="store_true", help="Encode the current frame's segmentation mask (via the separate segmentation_backbone) and append it as an extra, non-temporal token in the transformer sequence")
-    parser.add_argument("--add-segmentation-history-to-sequence", action="store_true", help="Encode every historical frame's segmentation mask (via segmentation_backbone) and append them as extra sequence tokens, with their own time embedding instance")
+    parser.add_argument("--add-segmentation-history-to-sequence", action="store_true", help="Encode every historical frame's segmentation mask (via segmentation_backbone) and append them as extra sequence tokens, sharing the RGB sequence's time embedding plus a learned modality vector")
+    parser.add_argument("--segmentation-history-downsample-ratio", type=int, default=1, help="With --add-segmentation-history-to-sequence, only encode every Nth historical mask (anchored at the most recent one) instead of all --history-len of them, e.g. history-len=15 ratio=4 keeps 4 segmentation tokens; RGB history is unaffected")
+    parser.add_argument("--skip-history-pixel-values", action="store_true", help="Don't encode history_pixel_values (the RGB history frames) into the sequence at all -- only the current RGB frame is used, alongside the segmentation history if --add-segmentation-history-to-sequence is also set")
     parser.add_argument("--test-only-path", default=None)
     parser.add_argument("--pretrained-backbone", \
                         default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260829_130505/best", \
@@ -176,7 +198,7 @@ def main():
     model.to(device)
 
     if args.test_only_path:
-        best_model, _ = load_checkpoint(args, Path(args.test_only_path) / "best", device)
+        best_model, _ = load_checkpoint(args, Path(args.test_only_path), device)
         run_dir = Path(args.test_only_path)
     else:
         best_model, run_dir = train(args, device, model, image_processor)
@@ -192,10 +214,21 @@ def main():
         best_model, test_loader, device,
         add_segmentation_to_sequence=args.add_segmentation_to_sequence,
         add_segmentation_history_to_sequence=args.add_segmentation_history_to_sequence,
+        segmentation_history_downsample_ratio=args.segmentation_history_downsample_ratio,
+        skip_history_pixel_values=args.skip_history_pixel_values,
     )
     if args.save_loaded_filenames:
         test_set.save_loaded_filenames(run_dir, "test")
     print(f"test_loss={test_loss:.4f} test_mae={test_mae:.4f}")
+
+    if args.debug and args.test_only_path:
+        visualize_temporal_attention(
+            best_model, test_set, device, run_dir,
+            add_segmentation_to_sequence=args.add_segmentation_to_sequence,
+            add_segmentation_history_to_sequence=args.add_segmentation_history_to_sequence,
+            segmentation_history_downsample_ratio=args.segmentation_history_downsample_ratio,
+            skip_history_pixel_values=args.skip_history_pixel_values,
+        )
 
 
 if __name__ == "__main__":
