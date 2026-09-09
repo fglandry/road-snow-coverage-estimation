@@ -54,13 +54,14 @@ class SnowCoverageRegressor(nn.Module):
     frame is more recent) before regressing off the current frame's output.
     """
 
-    def __init__(self, backbone_name, history_len, num_heads=8, num_layers=2, pretrained_backbone=None, use_segmentation_channel=False, pretrained_segmentation_backbone=None):
+    def __init__(self, backbone_name, history_len, num_heads=8, num_layers=2, pretrained_backbone=None, use_segmentation_channel=False, pretrained_segmentation_backbone=None, dropout=0.0):
         super().__init__()
         self.backbone_name = backbone_name
         self.history_len = history_len
         self.use_segmentation_channel = use_segmentation_channel
         self.backbone = AutoModel.from_pretrained(backbone_name)
         self.segmentation_backbone = AutoModel.from_pretrained(backbone_name)
+        self.dropout = dropout
 
         if use_segmentation_channel:
             expand_patch_embedding_for_segmentation(self.backbone, self.backbone_name)
@@ -90,10 +91,32 @@ class SnowCoverageRegressor(nn.Module):
         # this modality vector is what lets the model tell the segmentation-history
         # sequence apart from the RGB one
         self.segmentation_history_modality_embedding = nn.Parameter(torch.zeros(hidden_size))
+
+        # dropout=0 means no projection at all (not just a no-op Dropout), so
+        # these submodules are only created when there's actually a use for them;
+        # `dropout` is persisted through save/load_checkpoint so a reload always
+        # reconstructs the same architecture (with or without proj) as training used
+        self.use_proj = dropout > 0
+        if self.use_proj:
+            # applied after the RGB backbone's pooled output (_encode), independent
+            # weights from segmentation_proj since the two backbones' features come
+            # from different distributions
+            self.proj = nn.Sequential(
+                nn.Linear(hidden_size, hidden_size),
+                nn.LayerNorm(hidden_size),
+                nn.Dropout(dropout),
+            )
+            # same, but after the segmentation backbone's pooled output (_encode_segmentation)
+            self.segmentation_proj = nn.Sequential(
+                nn.Linear(hidden_size, hidden_size),
+                nn.LayerNorm(hidden_size),
+                nn.Dropout(dropout),
+            )
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=hidden_size,
             nhead=num_heads,
             dim_feedforward=hidden_size * 4,
+            #dropout=dropout,
             batch_first=True,
         )
         self.temporal_encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
@@ -104,7 +127,8 @@ class SnowCoverageRegressor(nn.Module):
         pooled = outputs.pooler_output
         if pooled is None:
             pooled = outputs.last_hidden_state[:, 0]
-        return pooled.flatten(1)
+        pooled = pooled.flatten(1)
+        return self.proj(pooled) if self.use_proj else pooled
 
     def _encode_segmentation(self, segmentation):
         """Encodes the (batch, H, W) binary road-snow mask with a separate
@@ -115,7 +139,8 @@ class SnowCoverageRegressor(nn.Module):
         pooled = outputs.pooler_output
         if pooled is None:
             pooled = outputs.last_hidden_state[:, 0]
-        return pooled.flatten(1)
+        pooled = pooled.flatten(1)
+        return self.segmentation_proj(pooled) if self.use_proj else pooled
 
     def _encode_segmentation_history(self, segmentation_history):
         """Encodes each frame of the (batch, history_len, H, W) historical
@@ -210,6 +235,7 @@ class SnowCoverageRegressor(nn.Module):
         loss = None
         if labels is not None:
             loss = F.mse_loss(preds, labels)
+            #loss = F.huber_loss(preds, labels, delta=1.0)
         return loss, preds
 
 
@@ -269,6 +295,7 @@ def save_checkpoint(model, image_processor, path):
         "backbone_name": model.backbone_name,
         "history_len": model.history_len if hasattr(model, "history_len") else 0,
         "use_segmentation_channel": getattr(model, "use_segmentation_channel", False),
+        "dropout": getattr(model, "dropout", 0.0),
         "state_dict": model.state_dict(),
     }
     torch.save(checkpoint, path / "model.pt")
@@ -285,6 +312,7 @@ def load_checkpoint(args, path, device):
         model = SnowCoverageRegressor(
             checkpoint["backbone_name"], checkpoint["history_len"],
             use_segmentation_channel=checkpoint.get("use_segmentation_channel", False),
+            dropout=checkpoint.get("dropout", 0.0),
         )
     model.load_state_dict(checkpoint["state_dict"])
     model.to(device)

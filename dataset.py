@@ -12,6 +12,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 from PIL import Image, ImageFile
+from torchvision import transforms
 from tqdm import tqdm
 from transformers import AutoImageProcessor
 
@@ -37,6 +38,7 @@ class RoadSnowDataset(Dataset):
         segmented_dir=SEGMENTED_DIR,
         mask_pixel_values_with_segmentation=False,
         track_loaded_filenames=False,
+        augment=False,
     ):
         self.image_processor = image_processor
         self.history_dir = Path(history_dir)
@@ -44,6 +46,40 @@ class RoadSnowDataset(Dataset):
         self.segmented_dir = Path(segmented_dir)
         self.mask_pixel_values_with_segmentation = mask_pixel_values_with_segmentation
         self._camera_index = {}
+
+        # applied to the raw RGB image (in _load_image, before image_processor's
+        # resize/normalize), for both the current frame and every history frame --
+        # never to segmentation/segmentation_history, which have their own loader
+        
+        """
+        self.transform = transforms.Compose([
+            transforms.RandomHorizontalFlip(p=0.5),
+            transforms.RandomApply([
+                transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.1)
+            ], p=0.5),
+            transforms.RandomRotation(5),
+        ]) if augment else None
+        """
+
+        self.transform = transforms.Compose([
+            transforms.RandomApply([
+                transforms.Compose([
+                    transforms.RandomHorizontalFlip(p=0.5),
+                    transforms.RandomApply([
+                        transforms.ColorJitter(
+                            brightness=0.2,
+                            contrast=0.2,
+                            saturation=0.1
+                        )
+                    ], p=0.5),
+                    transforms.RandomApply([
+                        transforms.RandomRotation(5)
+                    ], p=0.5),
+                ])
+            ], p=1.0),
+        ]) if augment else None
+        if augment:
+            print("Using data augmentation")
 
         self.debug_dir = Path(debug_dir) if debug_dir is not None else None
         if self.debug_dir is not None:
@@ -91,6 +127,8 @@ class RoadSnowDataset(Dataset):
 
     def _load_image(self, path):
         image = Image.open(path).convert("RGB")
+        if self.transform is not None:
+            image = self.transform(image)
         return self.image_processor(image, return_tensors="pt")["pixel_values"][0]
 
     def _load_segmentation(self, camera, timestamp, size):
