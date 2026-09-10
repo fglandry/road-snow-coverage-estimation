@@ -251,8 +251,8 @@ class RoadSnowDataset(Dataset):
             for _, frame_path, _, _ in history:
                 self.loaded_filenames[frame_path.name] = True
 
-        if self.debug_dir is not None:
-            self._save_debug_plot(path, history_frames, pixel_values, label)
+        #if self.debug_dir is not None:
+        #    self._save_debug_plot(path, history_frames, pixel_values, label)
 
         history_pixel_values = torch.stack(history_frames)
         segmentation_history = torch.stack(history_segmentations) if needs_segmentation_history else None
