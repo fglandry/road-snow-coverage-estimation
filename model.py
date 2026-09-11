@@ -5,9 +5,12 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 from transformers import AutoImageProcessor, AutoModel
 
+from patch_model import PatchRegressor
 from time_embeddings import TimeEmbedding
+from utils.patch_viz import visualize_patches_batch
 
 
 class SnowCoverageEmbeddingRegressor(nn.Module):
@@ -54,14 +57,54 @@ class SnowCoverageRegressor(nn.Module):
     frame is more recent) before regressing off the current frame's output.
     """
 
-    def __init__(self, backbone_name, history_len, num_heads=8, num_layers=2, pretrained_backbone=None, use_segmentation_channel=False, pretrained_segmentation_backbone=None, dropout=0.0):
+    def __init__(self, backbone_name, history_len, num_heads=8, num_layers=2, pretrained_backbone=None, use_segmentation_channel=False, pretrained_segmentation_backbone=None, dropout=0.0,
+                 use_patch_regressor=False, patch_regressor_backbone=None, patch_size=112, patch_regressor_weight=0.3, patch_coverage_threshold=0.99, max_patches_per_image=None, patch_regressor_batch_size=None,
+                 patch_regressor_only=False, pretrained_patch_regressor=None, pretrained_model=None):
         super().__init__()
+        if patch_regressor_only and not use_patch_regressor:
+            raise ValueError("patch_regressor_only=True requires use_patch_regressor=True")
+
         self.backbone_name = backbone_name
         self.history_len = history_len
         self.use_segmentation_channel = use_segmentation_channel
         self.backbone = AutoModel.from_pretrained(backbone_name)
         self.segmentation_backbone = AutoModel.from_pretrained(backbone_name)
         self.dropout = dropout
+
+        # applied (in forward) to whichever patches of the current frame lie
+        # fully inside the segmentation mask; a completely separate small ViT,
+        # not shared with self.backbone/self.segmentation_backbone
+        self.use_patch_regressor = use_patch_regressor
+        # when True, forward skips the whole temporal_encoder/history pipeline
+        # entirely and predicts purely from patch_regressor's per-sample average
+        # (self.backbone/self.temporal_encoder/self.regressor are still built,
+        # just never exercised in forward -- they get no gradients this way)
+        self.patch_regressor_only = patch_regressor_only
+        self.patch_size = patch_size
+        self.patch_regressor_weight = patch_regressor_weight
+        self.patch_coverage_threshold = patch_coverage_threshold
+        # caps how many of a sample's (best-coverage-first) patches actually go
+        # through PatchRegressor; None means no cap. All patches are still found
+        # by _extract_patches -- only inference is limited
+        self.max_patches_per_image = max_patches_per_image
+        # caps how many patches (across the whole flattened batch, not per
+        # sample) go through a single self.patch_regressor call; larger totals
+        # are split into sequential chunks (results are numerically identical
+        # either way -- this only trades peak per-call memory for extra calls)
+        self.patch_regressor_batch_size = patch_regressor_batch_size
+        if use_patch_regressor:
+            self.patch_regressor = PatchRegressor(patch_regressor_backbone or backbone_name)
+            self._patch_debug_index = 0  # incrementing filename counter for debug patch visualizations
+
+            if pretrained_patch_regressor is not None and not self.patch_regressor_only:
+                # e.g. a checkpoint previously trained with --use-patch-regressor
+                # and --patch-regressor-only, now reused as a fixed feature
+                # extractor inside a blended (non-patch-regressor-only) run
+                self.patch_regressor.load_state_dict(load_patch_regressor_state_dict(pretrained_patch_regressor))
+                print(f"Loaded pretrained patch regressor weights from {pretrained_patch_regressor}")
+                for param in self.patch_regressor.parameters():
+                    param.requires_grad = False
+            
 
         if use_segmentation_channel:
             expand_patch_embedding_for_segmentation(self.backbone, self.backbone_name)
@@ -122,45 +165,62 @@ class SnowCoverageRegressor(nn.Module):
         self.temporal_encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
         self.regressor = nn.Linear(hidden_size, 1)
 
-    def _encode(self, pixel_values):
-        outputs = self.backbone(pixel_values=pixel_values)
-        pooled = outputs.pooler_output
-        if pooled is None:
-            pooled = outputs.last_hidden_state[:, 0]
-        pooled = pooled.flatten(1)
-        return self.proj(pooled) if self.use_proj else pooled
+        if use_patch_regressor:
+            #self.combine_attention = nn.Linear(hidden_size, 2)
+            self.combine_attention = nn.Sequential(
+                nn.Linear(hidden_size + 2, hidden_size // 2),
+                nn.GELU(),
+                nn.Linear(hidden_size // 2, 2)
+            )
 
-    def _encode_segmentation(self, segmentation):
-        """Encodes the (batch, H, W) binary road-snow mask with a separate
-        backbone (same architecture as `self.backbone`, independent weights),
-        replicated to 3 channels to match its expected input."""
-        pixel_values = segmentation.unsqueeze(1).repeat(1, 3, 1, 1)
-        outputs = self.segmentation_backbone(pixel_values=pixel_values)
-        pooled = outputs.pooler_output
-        if pooled is None:
-            pooled = outputs.last_hidden_state[:, 0]
-        pooled = pooled.flatten(1)
-        return self.segmentation_proj(pooled) if self.use_proj else pooled
+        if pretrained_model is not None and not self.patch_regressor_only:
+            # warm-starts the WHOLE model from a previously saved checkpoint
+            compatible, skipped = load_compatible_state_dict(pretrained_model, self.state_dict())
+            missing = [k for k in self.state_dict() if k not in compatible]
+            self.load_state_dict(compatible, strict=False)
+            print(f"Loaded pretrained model weights from {pretrained_model} ({len(compatible)} tensors)")
+            if skipped:
+                print(f"  skipped {len(skipped)} tensor(s) from the checkpoint with no shape-matching counterpart here")
+            if missing:
+                print(f"  {len(missing)} tensor(s) in this model had no match in the checkpoint (left at their initialized values)")
 
-    def _encode_segmentation_history(self, segmentation_history):
-        """Encodes each frame of the (batch, history_len, H, W) historical
-        road-snow masks with `self.segmentation_backbone` (same one used for
-        `_encode_segmentation`), returning (batch, history_len, hidden_size)."""
-        history_len = segmentation_history.shape[1]
-        embeddings = [self._encode_segmentation(segmentation_history[:, t]) for t in range(history_len)]
-        return torch.stack(embeddings, dim=1)
+            # freeze exactly the parameters actually loaded from the checkpoint;
+            # anything left at its fresh init (the `missing` tensors above) has
+            # no pretrained values to rely on, so it stays trainable
+            loaded_names = set(compatible)
+            frozen = 0
+            for name, param in self.named_parameters():
+                if name in loaded_names:
+                    param.requires_grad = False
+                    frozen += 1
+            print(f"  froze {frozen} loaded parameter tensor(s)")
 
     def forward(self, pixel_values, history_pixel_values, timestamps, segmentation, segmentation_history=None,
                 labels=None,
                 add_segmentation_to_sequence=False,
                 add_segmentation_history_to_sequence=False,
                 segmentation_history_downsample_ratio=1,
-                skip_history_pixel_values=False):
+                skip_history_pixel_values=False,
+                debug=False,
+                combine_with_attention=True):
+
+        if self.patch_regressor_only:
+            # skips self.backbone/self.segmentation_backbone/self.temporal_encoder/
+            # self.regressor entirely -- predicts purely from patch_regressor
+            preds, _ = self._patch_regressor_scores(pixel_values, segmentation, debug)
+            loss = None
+            if labels is not None:
+                loss = F.mse_loss(preds, labels)
+            return loss, preds
 
         # history_len is derived from timestamps (not history_pixel_values) so it
         # stays meaningful even when skip_history_pixel_values discards the RGB
         # history entirely -- segmentation_history still needs it below
         history_len = timestamps.shape[1] - 1
+
+        # captured before use_segmentation_channel below turns pixel_values into
+        # a 4-channel tensor -- patch_regressor always wants plain 3-channel RGB
+        original_pixel_values = pixel_values
 
         if self.use_segmentation_channel:
             # each frame (current and historical) is concatenated with its own
@@ -232,11 +292,173 @@ class SnowCoverageRegressor(nn.Module):
         current_embedding = encoded[:, current_idx]
         preds = self.regressor(current_embedding).squeeze(-1)
 
+        if self.use_patch_regressor:
+            patch_avg, has_patches = self._patch_regressor_scores(original_pixel_values, segmentation, debug)
+            # samples with no qualifying patch fall back to their own preds
+            # (neutral, i.e. the blend below leaves preds unchanged for that sample)
+            patch_avg = torch.where(has_patches, patch_avg, preds.detach())
+            if combine_with_attention:
+                # attention over the two "modalities" (main model vs. patch
+                # regressor): a query built from the current frame's own
+                # embedding produces one softmax-normalized weight per modality,
+                # then the two scalar predictions are combined as a weighted sum
+                
+                #attn_weights = self.combine_attention(current_embedding).softmax(dim=-1)  # (batch, 2)
+                #values = torch.stack([preds, patch_avg], dim=-1)  # (batch, 2)
+                #preds = (attn_weights * values).sum(dim=-1)
+                fusion_input = torch.cat([
+                    current_embedding,
+                    preds.unsqueeze(-1),
+                    patch_avg.unsqueeze(-1)
+                ], dim=-1)
+                attn_weights = self.combine_attention(fusion_input).softmax(dim=-1)
+                values = torch.stack([preds, patch_avg], dim=-1)
+                preds = (attn_weights * values).sum(dim=-1)
+            else:
+                preds = (1 - self.patch_regressor_weight) * preds + self.patch_regressor_weight * patch_avg
+
         loss = None
         if labels is not None:
             loss = F.mse_loss(preds, labels)
             #loss = F.huber_loss(preds, labels, delta=1.0)
         return loss, preds
+
+    def _encode(self, pixel_values):
+        outputs = self.backbone(pixel_values=pixel_values)
+        pooled = outputs.pooler_output
+        if pooled is None:
+            pooled = outputs.last_hidden_state[:, 0]
+        pooled = pooled.flatten(1)
+        return self.proj(pooled) if self.use_proj else pooled
+
+    def _encode_segmentation(self, segmentation):
+        """Encodes the (batch, H, W) binary road-snow mask with a separate
+        backbone (same architecture as `self.backbone`, independent weights),
+        replicated to 3 channels to match its expected input."""
+        pixel_values = segmentation.unsqueeze(1).repeat(1, 3, 1, 1)
+        outputs = self.segmentation_backbone(pixel_values=pixel_values)
+        pooled = outputs.pooler_output
+        if pooled is None:
+            pooled = outputs.last_hidden_state[:, 0]
+        pooled = pooled.flatten(1)
+        return self.segmentation_proj(pooled) if self.use_proj else pooled
+
+    def _encode_segmentation_history(self, segmentation_history):
+        """Encodes each frame of the (batch, history_len, H, W) historical
+        road-snow masks with `self.segmentation_backbone` (same one used for
+        `_encode_segmentation`), returning (batch, history_len, hidden_size)."""
+        history_len = segmentation_history.shape[1]
+        embeddings = [self._encode_segmentation(segmentation_history[:, t]) for t in range(history_len)]
+        return torch.stack(embeddings, dim=1)
+
+    def _extract_patches(self, pixel_values, segmentation, patch_size, coverage_threshold, max_patches=None):
+        """Greedily finds non-overlapping `patch_size`x`patch_size` windows of
+        `pixel_values` (batch, 3, H, W) that are (at least `coverage_threshold`)
+        fully covered by `segmentation` (batch, H, W) -- i.e. patches that "fit
+        into" the segmented area -- placed to maximize covered area rather than
+        snapped to one fixed grid: at every step, the single highest-coverage
+        window (at any pixel offset) that still meets the threshold is picked,
+        then every window overlapping it is ruled out, repeating until nothing
+        left clears the threshold (or, if `max_patches` is set, until that many
+        patches have been picked for this sample -- since each step picks the
+        best remaining coverage, this always keeps the `max_patches` best-fitting
+        patches, not an arbitrary subset). This is a standard greedy (NMS-style)
+        packing heuristic, not an exact/optimal cover.
+
+        Returns (patches, sample_indices, positions):
+          - patches: (N, 3, patch_size, patch_size), every kept patch across
+            the whole batch -- None if no patch anywhere in the batch qualifies
+          - sample_indices: (N,) which batch sample each patch came from -- also
+            None in that case
+          - positions: list (length batch) of that sample's list of (row, col)
+            top-left corners, always returned (even empty) so debug
+            visualization can show why nothing qualified"""
+        batch, channels, height, width = pixel_values.shape
+        max_row, max_col = height - patch_size + 1, width - patch_size + 1
+        if max_row <= 0 or max_col <= 0:
+            return None, None, [[] for _ in range(batch)]
+
+        # coverage_map[b, r, c] = mean mask value of the patch_size window
+        # whose top-left corner is (r, c) -- every possible pixel offset, not
+        # just a fixed grid
+        coverage_map = F.avg_pool2d(segmentation.unsqueeze(1), kernel_size=patch_size, stride=1).squeeze(1)
+
+        all_patches = []
+        sample_indices = []
+        positions = []
+        for b in range(batch):
+            cov = coverage_map[b].clone()
+            sample_positions = []
+            while max_patches is None or len(sample_positions) < max_patches:
+                best = cov.max()
+                if best < coverage_threshold:
+                    break
+                row, col = divmod(int(cov.argmax()), cov.shape[1])
+                sample_positions.append((row, col))
+                all_patches.append(pixel_values[b, :, row:row + patch_size, col:col + patch_size])
+                sample_indices.append(b)
+                # suppress every window that would overlap the one just picked
+                r0, r1 = max(0, row - patch_size + 1), min(max_row, row + patch_size)
+                c0, c1 = max(0, col - patch_size + 1), min(max_col, col + patch_size)
+                cov[r0:r1, c0:c1] = -1
+            positions.append(sample_positions)
+
+        if not all_patches:
+            return None, None, positions
+        patches = torch.stack(all_patches, dim=0)
+        sample_indices = torch.tensor(sample_indices, device=pixel_values.device)
+        return patches, sample_indices, positions
+
+    def _patch_regressor_scores(self, pixel_values, segmentation, debug):
+        """Runs PatchRegressor over every patch of `pixel_values` (batch, 3, H,
+        W) that fits into `segmentation` (batch, H, W) (per _extract_patches),
+        returning:
+          - avg_scores: (batch,) each sample's average patch score (0 for
+            samples with no qualifying patch -- see `has_patches` for those)
+          - has_patches: (batch,) bool, whether that sample had >=1 patch
+        Also handles the optional --debug patch visualization and chunked/
+        checkpointed PatchRegressor calls (self.patch_regressor_batch_size)."""
+        patches, sample_indices, positions = self._extract_patches(
+            pixel_values, segmentation, self.patch_size, self.patch_coverage_threshold,
+            max_patches=self.max_patches_per_image,
+        )
+
+        if debug:
+            self._patch_debug_index = visualize_patches_batch(
+                pixel_values, segmentation, self.patch_size, positions,
+                "debug_samples/patches", self._patch_debug_index,
+            )
+
+        batch_size = pixel_values.shape[0]
+        avg_scores = pixel_values.new_zeros(batch_size)
+        has_patches = torch.zeros(batch_size, dtype=torch.bool, device=pixel_values.device)
+        if patches is None:
+            return avg_scores, has_patches
+
+        if patches.shape[-1] != self.patch_regressor.image_size:
+            patches = F.interpolate(
+                patches, size=(self.patch_regressor.image_size, self.patch_regressor.image_size),
+                mode="bilinear", align_corners=False,
+            )
+        if self.patch_regressor_batch_size is not None:
+            # gradient checkpointing: don't keep every chunk's activations in
+            # memory at once for backward -- recompute each chunk's activations
+            # from scratch during backward instead, so peak VRAM no longer
+            # grows with the number of chunks (trades some extra compute in
+            # exchange). A no-op extra cost when grad isn't required (e.g. eval
+            # under torch.no_grad()).
+            patch_scores = torch.cat([
+                checkpoint(self.patch_regressor, chunk, use_reentrant=False)
+                for chunk in patches.split(self.patch_regressor_batch_size)
+            ])  # (N,)
+        else:
+            patch_scores = self.patch_regressor(patches)  # (N,)
+
+        patch_sum = avg_scores.new_zeros(batch_size).index_add(0, sample_indices, patch_scores)
+        patch_count = avg_scores.new_zeros(batch_size).index_add(0, sample_indices, torch.ones_like(patch_scores))
+        has_patches = patch_count > 0
+        avg_scores = torch.where(has_patches, patch_sum / patch_count.clamp(min=1), avg_scores)
+        return avg_scores, has_patches
 
 
 def expand_patch_embedding_for_segmentation(backbone, backbone_name):
@@ -276,15 +498,48 @@ def expand_patch_embedding_for_segmentation(backbone, backbone_name):
     raise ValueError(f"Could not find a 3-channel input Conv2d layer in {backbone_name} to expand for the segmentation channel")
 
 
+def _load_submodule_state_dict(path, prefix):
+    """Extract just the `<prefix>*` weights from a checkpoint saved by
+    save_checkpoint, with the prefix stripped so the result can be loaded
+    directly into that submodule."""
+    path = Path(path)
+    checkpoint = torch.load(path / "model.pt", map_location="cpu", weights_only=True)
+    return {k[len(prefix):]: v for k, v in checkpoint["state_dict"].items() if k.startswith(prefix)}
+
+
 def load_backbone_state_dict(path):
     """Extract just the `backbone.*` weights from a checkpoint saved by
     save_checkpoint. Works regardless of which model class saved it (e.g.
     SnowCoverageBasicRegressor or SnowCoverageRegressor), since both name
     their backbone attribute `backbone`."""
+    return _load_submodule_state_dict(path, "backbone.")
+
+
+def load_patch_regressor_state_dict(path):
+    """Extract just the `patch_regressor.*` weights from a checkpoint saved by
+    save_checkpoint (e.g. one trained with --use-patch-regressor and
+    --patch-regressor-only)."""
+    return _load_submodule_state_dict(path, "patch_regressor.")
+
+
+def load_compatible_state_dict(path, model_state_dict):
+    """Loads a full checkpoint's state_dict (saved by save_checkpoint) and
+    filters it down to keys that exist in `model_state_dict` with matching
+    shapes -- so this can warm-start a differently-configured model (e.g.
+    different history_len, or with/without optional submodules like
+    patch_regressor) rather than requiring an exact architecture match.
+    Returns (compatible, skipped): `compatible` is ready to pass to
+    load_state_dict(strict=False); `skipped` lists the checkpoint keys that
+    didn't have a shape-matching counterpart."""
     path = Path(path)
     checkpoint = torch.load(path / "model.pt", map_location="cpu", weights_only=True)
-    prefix = "backbone."
-    return {k[len(prefix):]: v for k, v in checkpoint["state_dict"].items() if k.startswith(prefix)}
+    checkpoint_state_dict = checkpoint["state_dict"]
+    compatible = {
+        k: v for k, v in checkpoint_state_dict.items()
+        if k in model_state_dict and v.shape == model_state_dict[k].shape
+    }
+    skipped = sorted(set(checkpoint_state_dict) - set(compatible))
+    return compatible, skipped
 
 
 def save_checkpoint(model, image_processor, path):
@@ -296,6 +551,13 @@ def save_checkpoint(model, image_processor, path):
         "history_len": model.history_len if hasattr(model, "history_len") else 0,
         "use_segmentation_channel": getattr(model, "use_segmentation_channel", False),
         "dropout": getattr(model, "dropout", 0.0),
+        "use_patch_regressor": getattr(model, "use_patch_regressor", False),
+        "patch_regressor_backbone": model.patch_regressor.backbone_name if getattr(model, "use_patch_regressor", False) else None,
+        "patch_size": getattr(model, "patch_size", 112),
+        "patch_regressor_weight": getattr(model, "patch_regressor_weight", 0.3),
+        "patch_coverage_threshold": getattr(model, "patch_coverage_threshold", 0.99),
+        "max_patches_per_image": getattr(model, "max_patches_per_image", None),
+        "patch_regressor_only": getattr(model, "patch_regressor_only", False),
         "state_dict": model.state_dict(),
     }
     torch.save(checkpoint, path / "model.pt")
@@ -313,6 +575,13 @@ def load_checkpoint(args, path, device):
             checkpoint["backbone_name"], checkpoint["history_len"],
             use_segmentation_channel=checkpoint.get("use_segmentation_channel", False),
             dropout=checkpoint.get("dropout", 0.0),
+            use_patch_regressor=checkpoint.get("use_patch_regressor", False),
+            patch_regressor_backbone=checkpoint.get("patch_regressor_backbone", None),
+            patch_size=checkpoint.get("patch_size", 112),
+            patch_regressor_weight=checkpoint.get("patch_regressor_weight", 0.3),
+            patch_coverage_threshold=checkpoint.get("patch_coverage_threshold", 0.99),
+            max_patches_per_image=checkpoint.get("max_patches_per_image", None),
+            patch_regressor_only=checkpoint.get("patch_regressor_only", False),
         )
     model.load_state_dict(checkpoint["state_dict"])
     model.to(device)
