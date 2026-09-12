@@ -59,7 +59,8 @@ class SnowCoverageRegressor(nn.Module):
 
     def __init__(self, backbone_name, history_len, num_heads=8, num_layers=2, pretrained_backbone=None, use_segmentation_channel=False, pretrained_segmentation_backbone=None, dropout=0.0,
                  use_patch_regressor=False, patch_regressor_backbone=None, patch_size=112, patch_regressor_weight=0.3, patch_coverage_threshold=0.99, max_patches_per_image=None, patch_regressor_batch_size=None,
-                 patch_regressor_only=False, pretrained_patch_regressor=None, pretrained_model=None):
+                 patch_regressor_only=False, pretrained_patch_regressor=None, pretrained_model=None,
+                 patch_size_2=None, pretrained_patch_regressor_2=None):
         super().__init__()
         if patch_regressor_only and not use_patch_regressor:
             raise ValueError("patch_regressor_only=True requires use_patch_regressor=True")
@@ -92,6 +93,13 @@ class SnowCoverageRegressor(nn.Module):
         # are split into sequential chunks (results are numerically identical
         # either way -- this only trades peak per-call memory for extra calls)
         self.patch_regressor_batch_size = patch_regressor_batch_size
+        # second, independent patch regressor operating at its own patch size
+        # (e.g. 16px vs 12px); None means disabled -- single-patch-regressor
+        # behavior is unchanged. Persisted (unlike pretrained_patch_regressor_2,
+        # whose weights end up baked into the state_dict anyway) since it
+        # determines whether self.patch_regressor_2 and the wider
+        # self.combine_attention exist at all
+        self.patch_size_2 = patch_size_2
         if use_patch_regressor:
             self.patch_regressor = PatchRegressor(patch_regressor_backbone or backbone_name)
             self._patch_debug_index = 0  # incrementing filename counter for debug patch visualizations
@@ -104,6 +112,14 @@ class SnowCoverageRegressor(nn.Module):
                 print(f"Loaded pretrained patch regressor weights from {pretrained_patch_regressor}")
                 for param in self.patch_regressor.parameters():
                     param.requires_grad = False
+
+            if patch_size_2 is not None:
+                self.patch_regressor_2 = PatchRegressor(patch_regressor_backbone or backbone_name)
+                if pretrained_patch_regressor_2 is not None and not self.patch_regressor_only:
+                    self.patch_regressor_2.load_state_dict(load_patch_regressor_state_dict(pretrained_patch_regressor_2))
+                    print(f"Loaded pretrained patch regressor 2 weights from {pretrained_patch_regressor_2}")
+                    for param in self.patch_regressor_2.parameters():
+                        param.requires_grad = False
             
 
         if use_segmentation_channel:
@@ -166,11 +182,13 @@ class SnowCoverageRegressor(nn.Module):
         self.regressor = nn.Linear(hidden_size, 1)
 
         if use_patch_regressor:
-            #self.combine_attention = nn.Linear(hidden_size, 2)
+            # one modality for the main model's preds, plus one per patch
+            # regressor (1 or 2 depending on patch_size_2)
+            num_modalities = 2 if patch_size_2 is None else 3
             self.combine_attention = nn.Sequential(
-                nn.Linear(hidden_size + 2, hidden_size // 2),
+                nn.Linear(hidden_size + num_modalities, hidden_size // 2),
                 nn.GELU(),
-                nn.Linear(hidden_size // 2, 2)
+                nn.Linear(hidden_size // 2, num_modalities)
             )
 
         if pretrained_model is not None and not self.patch_regressor_only:
@@ -202,7 +220,8 @@ class SnowCoverageRegressor(nn.Module):
                 segmentation_history_downsample_ratio=1,
                 skip_history_pixel_values=False,
                 debug=False,
-                combine_with_attention=True):
+                combine_with_attention=True,
+                combine_with_consensus=False):
 
         if self.patch_regressor_only:
             # skips self.backbone/self.segmentation_backbone/self.temporal_encoder/
@@ -293,29 +312,49 @@ class SnowCoverageRegressor(nn.Module):
         preds = self.regressor(current_embedding).squeeze(-1)
 
         if self.use_patch_regressor:
-            patch_avg, has_patches = self._patch_regressor_scores(original_pixel_values, segmentation, debug)
-            # samples with no qualifying patch fall back to their own preds
-            # (neutral, i.e. the blend below leaves preds unchanged for that sample)
+            #if self.patch_size_2 is not None and not combine_with_attention:
+            #    raise ValueError(
+            #        "combine_with_attention=False is not supported with a second patch regressor "
+            #        "(patch_size_2 is set) -- the fixed-weight blend only combines two values"
+            #    )
+
+            patch_avg, has_patches = self._patch_regressor_scores(
+                original_pixel_values, segmentation, debug, self.patch_regressor, self.patch_size
+            )
             patch_avg = torch.where(has_patches, patch_avg, preds.detach())
+            values = [preds, patch_avg]
+
+            if self.patch_size_2 is not None:
+                patch_avg_2, has_patches_2 = self._patch_regressor_scores(
+                    original_pixel_values, segmentation, debug, self.patch_regressor_2, self.patch_size_2
+                )
+                patch_avg_2 = torch.where(has_patches_2, patch_avg_2, preds.detach())
+                values.append(patch_avg_2)
+
             if combine_with_attention:
-                # attention over the two "modalities" (main model vs. patch
+                # attention over the "modalities" (main model vs. each patch
                 # regressor): a query built from the current frame's own
-                # embedding produces one softmax-normalized weight per modality,
-                # then the two scalar predictions are combined as a weighted sum
-                
-                #attn_weights = self.combine_attention(current_embedding).softmax(dim=-1)  # (batch, 2)
-                #values = torch.stack([preds, patch_avg], dim=-1)  # (batch, 2)
-                #preds = (attn_weights * values).sum(dim=-1)
-                fusion_input = torch.cat([
-                    current_embedding,
-                    preds.unsqueeze(-1),
-                    patch_avg.unsqueeze(-1)
-                ], dim=-1)
+                # embedding plus the modalities' own scalar values produces one
+                # softmax-normalized weight per modality, then the scalar
+                # predictions are combined as a weighted sum
+                values = torch.stack(values, dim=-1)  # (batch, num_modalities)
+                fusion_input = torch.cat([current_embedding, values], dim=-1)
                 attn_weights = self.combine_attention(fusion_input).softmax(dim=-1)
-                values = torch.stack([preds, patch_avg], dim=-1)
                 preds = (attn_weights * values).sum(dim=-1)
+                #consensus = (preds > 2) & (preds < 9)
+                #preds = torch.where(consensus, new_preds, preds)
+            elif combine_with_consensus:
+                #increase_consensus = (patch_avg > preds) & (patch_avg_2 > preds) & (preds > 2)
+                #decrease_consensus = (patch_avg < preds) & (patch_avg_2 < preds) & (preds > 2)
+                #consensus = increase_consensus | decrease_consensus
+                consensus = (preds > 2) & (preds < 9)
+                average = 0.7*preds + 0.2*patch_avg + 0.1*patch_avg_2
+                preds = torch.where(consensus, average, preds)
             else:
-                preds = (1 - self.patch_regressor_weight) * preds + self.patch_regressor_weight * patch_avg
+                if self.patch_size_2 is not None:
+                    preds = (1 - self.patch_regressor_weight) * preds + self.patch_regressor_weight/2 * patch_avg + self.patch_regressor_weight/2 * patch_avg_2
+                else:
+                    preds = (1 - self.patch_regressor_weight) * preds + self.patch_regressor_weight * patch_avg
 
         loss = None
         if labels is not None:
@@ -409,24 +448,29 @@ class SnowCoverageRegressor(nn.Module):
         sample_indices = torch.tensor(sample_indices, device=pixel_values.device)
         return patches, sample_indices, positions
 
-    def _patch_regressor_scores(self, pixel_values, segmentation, debug):
-        """Runs PatchRegressor over every patch of `pixel_values` (batch, 3, H,
-        W) that fits into `segmentation` (batch, H, W) (per _extract_patches),
-        returning:
+    def _patch_regressor_scores(self, pixel_values, segmentation, debug, patch_regressor=None, patch_size=None):
+        """Runs `patch_regressor` (defaults to self.patch_regressor) over every
+        patch of `pixel_values` (batch, 3, H, W) that fits into `segmentation`
+        (batch, H, W) at `patch_size` (defaults to self.patch_size), per
+        _extract_patches. Explicit args let this be called a second time for a
+        second patch regressor at a different patch size. Returns:
           - avg_scores: (batch,) each sample's average patch score (0 for
             samples with no qualifying patch -- see `has_patches` for those)
           - has_patches: (batch,) bool, whether that sample had >=1 patch
         Also handles the optional --debug patch visualization and chunked/
         checkpointed PatchRegressor calls (self.patch_regressor_batch_size)."""
+        patch_regressor = self.patch_regressor if patch_regressor is None else patch_regressor
+        patch_size = self.patch_size if patch_size is None else patch_size
+
         patches, sample_indices, positions = self._extract_patches(
-            pixel_values, segmentation, self.patch_size, self.patch_coverage_threshold,
+            pixel_values, segmentation, patch_size, self.patch_coverage_threshold,
             max_patches=self.max_patches_per_image,
         )
 
         if debug:
             self._patch_debug_index = visualize_patches_batch(
-                pixel_values, segmentation, self.patch_size, positions,
-                "debug_samples/patches", self._patch_debug_index,
+                pixel_values, segmentation, patch_size, positions,
+                f"debug_samples/patches_{patch_size}px", self._patch_debug_index,
             )
 
         batch_size = pixel_values.shape[0]
@@ -435,9 +479,9 @@ class SnowCoverageRegressor(nn.Module):
         if patches is None:
             return avg_scores, has_patches
 
-        if patches.shape[-1] != self.patch_regressor.image_size:
+        if patches.shape[-1] != patch_regressor.image_size:
             patches = F.interpolate(
-                patches, size=(self.patch_regressor.image_size, self.patch_regressor.image_size),
+                patches, size=(patch_regressor.image_size, patch_regressor.image_size),
                 mode="bilinear", align_corners=False,
             )
         if self.patch_regressor_batch_size is not None:
@@ -448,11 +492,11 @@ class SnowCoverageRegressor(nn.Module):
             # exchange). A no-op extra cost when grad isn't required (e.g. eval
             # under torch.no_grad()).
             patch_scores = torch.cat([
-                checkpoint(self.patch_regressor, chunk, use_reentrant=False)
+                checkpoint(patch_regressor, chunk, use_reentrant=False)
                 for chunk in patches.split(self.patch_regressor_batch_size)
             ])  # (N,)
         else:
-            patch_scores = self.patch_regressor(patches)  # (N,)
+            patch_scores = patch_regressor(patches)  # (N,)
 
         patch_sum = avg_scores.new_zeros(batch_size).index_add(0, sample_indices, patch_scores)
         patch_count = avg_scores.new_zeros(batch_size).index_add(0, sample_indices, torch.ones_like(patch_scores))
@@ -558,6 +602,7 @@ def save_checkpoint(model, image_processor, path):
         "patch_coverage_threshold": getattr(model, "patch_coverage_threshold", 0.99),
         "max_patches_per_image": getattr(model, "max_patches_per_image", None),
         "patch_regressor_only": getattr(model, "patch_regressor_only", False),
+        "patch_size_2": getattr(model, "patch_size_2", None),
         "state_dict": model.state_dict(),
     }
     torch.save(checkpoint, path / "model.pt")
@@ -582,6 +627,7 @@ def load_checkpoint(args, path, device):
             patch_coverage_threshold=checkpoint.get("patch_coverage_threshold", 0.99),
             max_patches_per_image=checkpoint.get("max_patches_per_image", None),
             patch_regressor_only=checkpoint.get("patch_regressor_only", False),
+            patch_size_2=checkpoint.get("patch_size_2", None),
         )
     model.load_state_dict(checkpoint["state_dict"])
     model.to(device)
