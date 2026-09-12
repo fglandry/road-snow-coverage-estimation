@@ -24,6 +24,7 @@ from dataset import RoadSnowDataset, collate_batch
 from model import SnowCoverageRegressor, SnowCoverageEmbeddingRegressor
 from model import load_checkpoint, save_checkpoint
 from utils.attention_viz import visualize_temporal_attention
+from utils.patch_predictions_viz import visualize_patch_predictions
 
 DATASET_DIR = Path(__file__).resolve().parent / "dataset" / "stratified"
 RAW_DATASET_DIR = Path(__file__).resolve().parent / "dataset" / "dataset"
@@ -55,6 +56,8 @@ def build_model(args, history_len, pretrained_backbone=None):
             patch_regressor_only=args.patch_regressor_only,
             pretrained_patch_regressor=args.pretrained_patch_regressor,
             pretrained_model=args.pretrained_model,
+            patch_size_2=args.patch_size_2,
+            pretrained_patch_regressor_2=args.pretrained_patch_regressor_2,
         )
     return model, image_processor
 
@@ -183,20 +186,22 @@ def main():
     parser.add_argument("--history-len", type=int, default=7, help="Number of past frames to feed the model alongside the current one")
     parser.add_argument("--output-dir", default="checkpoints", help="Where to save checkpoints (best, and per-epoch if --save-every-epoch)")
     parser.add_argument("--save-every-epoch", action="store_true", help="In addition to the best checkpoint, save one at the end of every epoch to <run_dir>/epoch_<N>")
-    parser.add_argument("--epochs", type=int, default=15)
-    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--dropout", type=float, default=0.0, help="Dropout probability used in temporal_encoder and the post-backbone projection layers (proj, applied after _encode; segmentation_proj, applied after _encode_segmentation)")
     parser.add_argument("--use-patch-regressor", action="store_true", help="Run a separate small ViT (PatchRegressor, patch_model.py) over every non-overlapping --patch-size patch of the current frame that lies fully inside the segmentation mask; the average patch score is blended into preds by --patch-regressor-weight")
     parser.add_argument("--patch-regressor-backbone", default="facebook/convnext-tiny-224", help="Hugging Face checkpoint for PatchRegressor's ViT; defaults to --model if unset")
     parser.add_argument("--patch-size", type=int, default=12, help="Side length (pixels, in the already-resized pixel_values/segmentation space) of each non-overlapping tile checked against the segmentation mask for --use-patch-regressor")
-    parser.add_argument("--patch-regressor-weight", type=float, default=0.1, help="Blend weight for the patch-regressor's per-sample average score: preds = (1-w)*preds + w*patch_avg")
+    parser.add_argument("--patch-regressor-weight", type=float, default=0.4, help="Blend weight for the patch-regressor's per-sample average score: preds = (1-w)*preds + w*patch_avg")
     parser.add_argument("--patch-coverage-threshold", type=float, default=0.99, help="Minimum fraction of a tile's pixels that must be inside the segmentation mask for that tile to be used by --use-patch-regressor")
     parser.add_argument("--max-patches-per-image", type=int, default=96, help="Cap how many of a sample's qualifying patches (best-coverage-first) are actually run through PatchRegressor; unset means no cap")
-    parser.add_argument("--patch-regressor-batch-size", type=int, default=32, help="Cap how many patches (across the whole flattened batch) go through a single PatchRegressor call; larger totals are split into sequential chunks. Unset means no cap (one call for all patches)")
+    parser.add_argument("--patch-regressor-batch-size", type=int, default=16, help="Cap how many patches (across the whole flattened batch) go through a single PatchRegressor call; larger totals are split into sequential chunks. Unset means no cap (one call for all patches)")
     parser.add_argument("--patch-regressor-only", action="store_true", help="Predict purely from PatchRegressor's per-sample average, skipping self.backbone/temporal_encoder/history entirely. Requires --use-patch-regressor")
-    parser.add_argument("--pretrained-patch-regressor", default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260910_184802_16px_patch/best", help="Path to a checkpoint dir (e.g. one trained with --use-patch-regressor --patch-regressor-only) whose patch_regressor weights should initialize this model's PatchRegressor; frozen after loading. Typically used with --use-patch-regressor set but --patch-regressor-only unset")
+    parser.add_argument("--pretrained-patch-regressor", default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260911_142829_12px_patch/best", help="Path to a checkpoint dir (e.g. one trained with --use-patch-regressor --patch-regressor-only) whose patch_regressor weights should initialize this model's PatchRegressor; frozen after loading. Typically used with --use-patch-regressor set but --patch-regressor-only unset") # /home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260910_184802_16px_patch/best
     parser.add_argument("--pretrained-model", default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260911_101253_seq_base/best", help="Path to a checkpoint dir whose weights should warm-start this whole SnowCoverageRegressor (every submodule, not just one), loading only shape-matching tensors so a differently-configured model (e.g. different --history-len or --use-patch-regressor) still loads what it can. Unlike --pretrained-backbone etc., nothing gets frozen -- meant for continuing to train the whole model")
+    parser.add_argument("--patch-size-2", type=int, default=None, help="If set, run a SECOND, independent PatchRegressor at this patch size (in addition to --patch-size) under --use-patch-regressor; results from both are combined via --combine-with-attention (required when this is set)")
+    parser.add_argument("--pretrained-patch-regressor-2", default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260910_184802_16px_patch/best", help="Path to a checkpoint dir whose patch_regressor weights should initialize the SECOND PatchRegressor (--patch-size-2); frozen after loading, like --pretrained-patch-regressor")
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--debug", action="store_true", help="Save a plot of the 10 history frames + current frame for every training sample fetched, to debug_samples/")
     parser.add_argument("--augment", action="store_true", help="Apply random data augmentation (horizontal flip, color jitter, small rotation) to pixel_values and history_pixel_values on the train split only; never applied to segmentation or segmentation_history")
@@ -251,14 +256,17 @@ def main():
         test_set.save_loaded_filenames(run_dir, "test")
     print(f"test_loss={test_loss:.4f} test_mae={test_mae:.4f}")
 
-    if args.debug and args.test_only_path:
-        visualize_temporal_attention(
-            best_model, test_set, device, run_dir,
-            add_segmentation_to_sequence=args.add_segmentation_to_sequence,
-            add_segmentation_history_to_sequence=args.add_segmentation_history_to_sequence,
-            segmentation_history_downsample_ratio=args.segmentation_history_downsample_ratio,
-            skip_history_pixel_values=args.skip_history_pixel_values,
-        )
+    #if args.debug and args.test_only_path:
+    #    visualize_temporal_attention(
+    #        best_model, test_set, device, run_dir,
+    #        add_segmentation_to_sequence=args.add_segmentation_to_sequence,
+    #        add_segmentation_history_to_sequence=args.add_segmentation_history_to_sequence,
+    #        segmentation_history_downsample_ratio=args.segmentation_history_downsample_ratio,
+    #        skip_history_pixel_values=args.skip_history_pixel_values,
+    #    )
+
+    if args.debug and args.test_only_path and args.use_patch_regressor:
+        visualize_patch_predictions(best_model, test_set, device, run_dir)
 
 
 if __name__ == "__main__":
