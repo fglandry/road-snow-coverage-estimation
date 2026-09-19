@@ -220,7 +220,7 @@ class HeatmapRegressor(nn.Module):
     def __init__(self, use_segmentation_channel=True, fpn_channels=256,
                  score_max=10.0, pretrained=True,
                  use_unet_decoder=True,
-                 grid_size=28, transformer_d_model=256, transformer_heads=8, transformer_layers=4):
+                 grid_size=56, transformer_d_model=256, transformer_heads=8, transformer_layers=4):
         super().__init__()
         self.use_segmentation_channel = use_segmentation_channel
         self.score_max = score_max
