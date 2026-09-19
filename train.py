@@ -21,9 +21,12 @@ from tqdm import tqdm
 from transformers import AutoImageProcessor
 
 from dataset import RoadSnowDataset, collate_batch
+from heatmap_model import HeatmapRegressor
+from heatmap_model import load_checkpoint as load_heatmap_checkpoint, save_checkpoint as save_heatmap_checkpoint
 from model import SnowCoverageRegressor, SnowCoverageEmbeddingRegressor
 from model import load_checkpoint, save_checkpoint
 from utils.attention_viz import visualize_temporal_attention
+from utils.heatmap_viz import visualize_heatmaps
 from utils.patch_predictions_viz import visualize_patch_predictions
 
 DATASET_DIR = Path(__file__).resolve().parent / "dataset" / "stratified"
@@ -38,7 +41,9 @@ def build_model(args, history_len, pretrained_backbone=None):
     "google/vit-base-patch16-224-in21k", "facebook/convnext-tiny-224"
     """
     image_processor = AutoImageProcessor.from_pretrained(args.model)
-    if args.encoder_only:
+    if args.use_heatmap_regressor:
+        model = HeatmapRegressor(use_segmentation_channel=args.use_segmentation_channel)
+    elif args.encoder_only:
         model = SnowCoverageEmbeddingRegressor(args.model, args.use_segmentation_channel)
     else:
         model = SnowCoverageRegressor(
@@ -76,7 +81,7 @@ def run_epoch(model, loader, device, optimizer=None, add_segmentation_to_sequenc
             history_pixel_values = history_pixel_values.to(device)
             timestamps = timestamps.to(device)
             labels = labels.to(device)
-            loss, preds = model(
+            loss, preds, *_ = model(
                 pixel_values=pixel_values,
                 history_pixel_values=history_pixel_values,
                 timestamps=timestamps,
@@ -109,6 +114,15 @@ def run_epoch(model, loader, device, optimizer=None, add_segmentation_to_sequenc
     return total_loss / n, total_abs_err / n
 
 def train(args, device, model, image_processor):
+    # HeatmapRegressor has its own save/load_checkpoint (heatmap_model.py) since
+    # it isn't part of the SnowCoverageRegressor/SnowCoverageEmbeddingRegressor
+    # family model.py's load_checkpoint reconstructs from args.encoder_only
+    if args.use_heatmap_regressor:
+        save_model_checkpoint = save_heatmap_checkpoint
+        load_model_checkpoint = lambda path, device: load_heatmap_checkpoint(path, device)
+    else:
+        save_model_checkpoint = save_checkpoint
+        load_model_checkpoint = lambda path, device: load_checkpoint(args, path, device)
 
     dataset_dir = Path(args.dataset_dir)
     debug_dir = "debug_samples" if args.debug else None
@@ -164,18 +178,18 @@ def train(args, device, model, image_processor):
 
         if val_loss < best_val_loss:
             best_val_loss = val_loss
-            save_checkpoint(model, image_processor, run_dir / "best")
+            save_model_checkpoint(model, image_processor, run_dir / "best")
             print(f"  saved new best checkpoint (val_loss={val_loss:.4f})")
 
         if args.save_every_epoch:
-            save_checkpoint(model, image_processor, run_dir / f"epoch_{epoch}")
+            save_model_checkpoint(model, image_processor, run_dir / f"epoch_{epoch}")
             print(f"  saved epoch {epoch} checkpoint")
 
     if best_val_loss == float("inf"):
         print("no checkpoint was saved (val_loss never improved); skipping test evaluation")
         return None, run_dir
 
-    best_model, _ = load_checkpoint(args, run_dir / "best", device)
+    best_model, _ = load_model_checkpoint(run_dir / "best", device)
     return best_model, run_dir
 
 def main():
@@ -186,28 +200,29 @@ def main():
     parser.add_argument("--history-len", type=int, default=7, help="Number of past frames to feed the model alongside the current one")
     parser.add_argument("--output-dir", default="checkpoints", help="Where to save checkpoints (best, and per-epoch if --save-every-epoch)")
     parser.add_argument("--save-every-epoch", action="store_true", help="In addition to the best checkpoint, save one at the end of every epoch to <run_dir>/epoch_<N>")
-    parser.add_argument("--epochs", type=int, default=10)
-    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--dropout", type=float, default=0.0, help="Dropout probability used in temporal_encoder and the post-backbone projection layers (proj, applied after _encode; segmentation_proj, applied after _encode_segmentation)")
     parser.add_argument("--use-patch-regressor", action="store_true", help="Run a separate small ViT (PatchRegressor, patch_model.py) over every non-overlapping --patch-size patch of the current frame that lies fully inside the segmentation mask; the average patch score is blended into preds by --patch-regressor-weight")
     parser.add_argument("--patch-regressor-backbone", default="facebook/convnext-tiny-224", help="Hugging Face checkpoint for PatchRegressor's ViT; defaults to --model if unset")
-    parser.add_argument("--patch-size", type=int, default=12, help="Side length (pixels, in the already-resized pixel_values/segmentation space) of each non-overlapping tile checked against the segmentation mask for --use-patch-regressor")
-    parser.add_argument("--patch-regressor-weight", type=float, default=0.4, help="Blend weight for the patch-regressor's per-sample average score: preds = (1-w)*preds + w*patch_avg")
+    parser.add_argument("--patch-size", type=int, default=16, help="Side length (pixels, in the already-resized pixel_values/segmentation space) of each non-overlapping tile checked against the segmentation mask for --use-patch-regressor")
+    parser.add_argument("--patch-regressor-weight", type=float, default=0.3, help="Blend weight for the patch-regressor's per-sample average score: preds = (1-w)*preds + w*patch_avg")
     parser.add_argument("--patch-coverage-threshold", type=float, default=0.99, help="Minimum fraction of a tile's pixels that must be inside the segmentation mask for that tile to be used by --use-patch-regressor")
     parser.add_argument("--max-patches-per-image", type=int, default=96, help="Cap how many of a sample's qualifying patches (best-coverage-first) are actually run through PatchRegressor; unset means no cap")
     parser.add_argument("--patch-regressor-batch-size", type=int, default=16, help="Cap how many patches (across the whole flattened batch) go through a single PatchRegressor call; larger totals are split into sequential chunks. Unset means no cap (one call for all patches)")
     parser.add_argument("--patch-regressor-only", action="store_true", help="Predict purely from PatchRegressor's per-sample average, skipping self.backbone/temporal_encoder/history entirely. Requires --use-patch-regressor")
-    parser.add_argument("--pretrained-patch-regressor", default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260911_142829_12px_patch/best", help="Path to a checkpoint dir (e.g. one trained with --use-patch-regressor --patch-regressor-only) whose patch_regressor weights should initialize this model's PatchRegressor; frozen after loading. Typically used with --use-patch-regressor set but --patch-regressor-only unset") # /home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260910_184802_16px_patch/best
+    parser.add_argument("--pretrained-patch-regressor", default=None, help="Path to a checkpoint dir (e.g. one trained with --use-patch-regressor --patch-regressor-only) whose patch_regressor weights should initialize this model's PatchRegressor; frozen after loading. Typically used with --use-patch-regressor set but --patch-regressor-only unset") # /home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260910_184802_16px_patch/best
     parser.add_argument("--pretrained-model", default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260911_101253_seq_base/best", help="Path to a checkpoint dir whose weights should warm-start this whole SnowCoverageRegressor (every submodule, not just one), loading only shape-matching tensors so a differently-configured model (e.g. different --history-len or --use-patch-regressor) still loads what it can. Unlike --pretrained-backbone etc., nothing gets frozen -- meant for continuing to train the whole model")
     parser.add_argument("--patch-size-2", type=int, default=None, help="If set, run a SECOND, independent PatchRegressor at this patch size (in addition to --patch-size) under --use-patch-regressor; results from both are combined via --combine-with-attention (required when this is set)")
-    parser.add_argument("--pretrained-patch-regressor-2", default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260910_184802_16px_patch/best", help="Path to a checkpoint dir whose patch_regressor weights should initialize the SECOND PatchRegressor (--patch-size-2); frozen after loading, like --pretrained-patch-regressor")
+    parser.add_argument("--pretrained-patch-regressor-2", default=None, help="Path to a checkpoint dir whose patch_regressor weights should initialize the SECOND PatchRegressor (--patch-size-2); frozen after loading, like --pretrained-patch-regressor")
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--debug", action="store_true", help="Save a plot of the 10 history frames + current frame for every training sample fetched, to debug_samples/")
     parser.add_argument("--augment", action="store_true", help="Apply random data augmentation (horizontal flip, color jitter, small rotation) to pixel_values and history_pixel_values on the train split only; never applied to segmentation or segmentation_history")
     parser.add_argument("--save-loaded-filenames", action="store_true", help="Accumulate every image filename loaded (as a current or historical frame) for the train/val splits each epoch and for the test split after evaluation, writing each to <run_dir>/loaded_filenames_<split>.txt")
     parser.add_argument("--mask-pixel-values-with-segmentation", action="store_true", help="Zero out the parts of pixel_values and history_pixel_values that fall outside the segmentation mask before encoding")
     parser.add_argument("--encoder-only", default=False)
+    parser.add_argument("--use-heatmap-regressor", action="store_true", help="Use HeatmapRegressor (heatmap_model.py) instead: a ConvNeXt-Tiny + FPN model that predicts a dense per-pixel snow-level map, supervised by averaging it over the segmented (road) area only. Takes priority over --encoder-only; mutually exclusive with the SnowCoverageRegressor-specific flags (--use-patch-regressor, --add-segmentation-to-sequence, etc.), which it silently ignores. Reuses --use-segmentation-channel to choose [RGB, mask] (4ch) vs. mask-zeroed RGB (3ch) as input")
     parser.add_argument("--use-segmentation-channel", action="store_true", help="Feed the segmentation mask as a 4th input channel (alongside RGB) to the backbone(s)")
     parser.add_argument("--add-segmentation-to-sequence", action="store_true", help="Encode the current frame's segmentation mask (via the separate segmentation_backbone) and append it as an extra, non-temporal token in the transformer sequence")
     parser.add_argument("--add-segmentation-history-to-sequence", action="store_true", help="Encode every historical frame's segmentation mask (via segmentation_backbone) and append them as extra sequence tokens, sharing the RGB sequence's time embedding plus a learned modality vector")
@@ -232,7 +247,10 @@ def main():
     model.to(device)
 
     if args.test_only_path:
-        best_model, _ = load_checkpoint(args, Path(args.test_only_path), device)
+        if args.use_heatmap_regressor:
+            best_model, _ = load_heatmap_checkpoint(Path(args.test_only_path), device)
+        else:
+            best_model, _ = load_checkpoint(args, Path(args.test_only_path), device)
         run_dir = Path(args.test_only_path)
     else:
         best_model, run_dir = train(args, device, model, image_processor)
@@ -265,8 +283,11 @@ def main():
     #        skip_history_pixel_values=args.skip_history_pixel_values,
     #    )
 
-    if args.debug and args.test_only_path and args.use_patch_regressor:
+    if args.debug and args.test_only_path and args.use_patch_regressor and not args.use_heatmap_regressor:
         visualize_patch_predictions(best_model, test_set, device, run_dir)
+
+    if args.debug and args.test_only_path and args.use_heatmap_regressor:
+        visualize_heatmaps(best_model, test_set, device, run_dir)
 
 
 if __name__ == "__main__":
