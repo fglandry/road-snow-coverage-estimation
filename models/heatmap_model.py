@@ -17,222 +17,11 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torchvision.models import ConvNeXt_Tiny_Weights, convnext_tiny
 from transformers import AutoImageProcessor
 
-from models.swin_transformer import SwinTransformer
-
-
-def _expand_stem_conv(conv):
-    """Returns a new Conv2d with one extra input channel appended, copying the
-    original's weights and initializing the new channel to their mean, so the
-    layer initially behaves close to the original pretrained one."""
-    new_conv = nn.Conv2d(
-        in_channels=conv.in_channels + 1,
-        out_channels=conv.out_channels,
-        kernel_size=conv.kernel_size,
-        stride=conv.stride,
-        padding=conv.padding,
-        bias=conv.bias is not None,
-    )
-    with torch.no_grad():
-        new_conv.weight[:, :conv.in_channels] = conv.weight
-        new_conv.weight[:, conv.in_channels:] = conv.weight.mean(dim=1, keepdim=True)
-        if conv.bias is not None:
-            new_conv.bias.copy_(conv.bias)
-    return new_conv
-
-
-class ConvNeXtMultiScaleEncoder(nn.Module):
-    """Wraps torchvision's ConvNeXt-Tiny, exposing its 4 stage outputs (strides
-    4, 8, 16, 32) as a feature pyramid for an FPN decoder."""
-
-    # indices into convnext_tiny().features whose output is one pyramid level
-    _stage_indices = (1, 3, 5, 7)
-
-    def __init__(self, in_channels=3, pretrained=True):
-        super().__init__()
-        weights = ConvNeXt_Tiny_Weights.DEFAULT if pretrained else None
-        self.features = convnext_tiny(weights=weights).features
-
-        if in_channels != 3:
-            stem = self.features[0][0]
-            self.features[0][0] = _expand_stem_conv(stem)
-
-        # discover each pyramid level's channel count with a dummy forward
-        # pass, rather than hardcoding ConvNeXt-Tiny's specific widths
-        with torch.no_grad():
-            dummy = torch.zeros(1, in_channels, 224, 224)
-            self.out_channels = [feat.shape[1] for feat in self._forward_stages(dummy)]
-
-    def _forward_stages(self, x):
-        stage_outputs = []
-        for i, layer in enumerate(self.features):
-            x = layer(x)
-            if i in self._stage_indices:
-                stage_outputs.append(x)
-        return stage_outputs
-
-    def forward(self, x):
-        """Returns [C2, C3, C4, C5] feature maps at strides [4, 8, 16, 32]."""
-        return self._forward_stages(x)
-
-
-class FPNDecoder(nn.Module):
-    """Standard top-down FPN: a 1x1 lateral conv unifies each pyramid level to
-    `fpn_channels`, coarsest-to-finest upsample-and-add builds the merged
-    pyramid, and each merged level is smoothed by a 3x3 conv. Returns only the
-    finest (stride-4) smoothed level, for a single dense output map."""
-
-    def __init__(self, in_channels_list, fpn_channels=256):
-        super().__init__()
-        self.lateral_convs = nn.ModuleList([
-            nn.Conv2d(c, fpn_channels, kernel_size=1) for c in in_channels_list
-        ])
-        self.smooth_convs = nn.ModuleList([
-            nn.Conv2d(fpn_channels, fpn_channels, kernel_size=3, padding=1) for _ in in_channels_list
-        ])
-
-    def forward(self, features):
-        """features: [C2, C3, C4, C5], finest resolution first."""
-        laterals = [conv(feat) for conv, feat in zip(self.lateral_convs, features)]
-
-        merged = [laterals[-1]]
-        for lateral in reversed(laterals[:-1]):
-            upsampled = F.interpolate(merged[-1], size=lateral.shape[-2:], mode="nearest")
-            merged.append(lateral + upsampled)
-        merged.reverse()  # coarsest-first -> finest-first
-
-        return self.smooth_convs[0](merged[0])  # finest (stride-4) level only
-
-
-class UNetDecoderBlock(nn.Module):
-    """Upsamples the coarser input to the skip connection's resolution,
-    concatenates it, then fuses with two 3x3 convs (classic U-Net block)."""
-
-    def __init__(self, in_channels, skip_channels, out_channels):
-        super().__init__()
-        self.conv1 = nn.Conv2d(in_channels + skip_channels, out_channels, kernel_size=3, padding=1)
-        self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1)
-        self.act = nn.ReLU(inplace=True)
-
-    def forward(self, x, skip):
-        x = F.interpolate(x, size=skip.shape[-2:], mode="nearest")
-        x = torch.cat([x, skip], dim=1)
-        x = self.act(self.conv1(x))
-        x = self.act(self.conv2(x))
-        return x
-
-
-class UNetDecoder(nn.Module):
-    """Classic U-Net-style decoder: a bottleneck conv on the coarsest feature
-    map, then coarsest-to-finest upsample + concat-skip-connection +
-    double-conv fusion at each pyramid level (unlike FPNDecoder's lateral 1x1
-    + additive top-down). Returns only the finest (stride-4) fused level."""
-
-    def __init__(self, in_channels_list, decoder_channels=256):
-        super().__init__()
-        # in_channels_list: [C2, C3, C4, C5] channel counts, finest first
-        self.bottleneck = nn.Sequential(
-            nn.Conv2d(in_channels_list[-1], decoder_channels, kernel_size=3, padding=1),
-            nn.ReLU(inplace=True),
-        )
-        skip_channels_list = list(reversed(in_channels_list[:-1]))  # coarsest-to-finest skips
-        self.blocks = nn.ModuleList([
-            UNetDecoderBlock(decoder_channels, skip_c, decoder_channels) for skip_c in skip_channels_list
-        ])
-
-    def forward(self, features):
-        """features: [C2, C3, C4, C5], finest resolution first."""
-        x = self.bottleneck(features[-1])
-        for block, skip in zip(self.blocks, reversed(features[:-1])):
-            x = block(x, skip)
-        return x  # finest (stride-4) level only
-
-
-class VisionTransformer(nn.Module):
-    """Alternative to the CNN-encoder + FPN/U-Net decoder: patchifies the
-    image into a grid_size x grid_size token grid (X, a strided conv, ViT
-    style), runs a transformer encoder over the tokens (X'), then projects
-    each token to a single snow-intensity logit:
-
-        X  = patchify(image) + pos_embed          # (batch, N, d), N = grid_size^2
-        X' = TransformerEncoder(X)
-        logits = Linear(X')                       # (batch, N, 1)
-
-    reshaped to (batch, 1, grid_size, grid_size) -- a coarse logit-space
-    heatmap, one value per patch. Trained from scratch (no pretrained
-    weights), unlike ConvNeXtMultiScaleEncoder."""
-
-    def __init__(self, in_channels=3, image_size=224, grid_size=8, d_model=256,
-                 num_heads=8, num_layers=4, dropout=0.1):
-        super().__init__()
-        assert image_size % grid_size == 0, "image_size must be divisible by grid_size"
-        patch_size = image_size // grid_size
-        self.grid_size = grid_size
-
-        self.patch_embed = nn.Conv2d(in_channels, d_model, kernel_size=patch_size, stride=patch_size)
-        self.pos_embed = nn.Parameter(torch.zeros(1, grid_size * grid_size, d_model))
-
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=d_model, nhead=num_heads, dim_feedforward=d_model * 4,
-            dropout=dropout, batch_first=True,
-        )
-        # enable_nested_tensor=False: otherwise the eval-mode fast path zeroes
-        # out padded (masked) tokens' outputs while train mode doesn't
-        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers, enable_nested_tensor=False)
-        self.head = nn.Linear(d_model, 1)
-
-    def forward(self, x, return_all_layers=False, key_padding_mask=None):
-        """x: (batch, in_channels, image_size, image_size).
-
-        return_all_layers=False (default): returns logits, (batch, 1,
-        grid_size, grid_size).
-
-        return_all_layers=True: skips the final head and instead returns the
-        list of every transformer layer's own token output (each (batch, N,
-        d_model)), for use_vit_skip_connections -- manually looping
-        self.transformer.layers rather than calling self.transformer(tokens)
-        as a whole gives identical per-layer values (self.transformer has no
-        final norm, so this changes nothing about the final-layer result).
-
-        key_padding_mask: optional (batch, N) bool, True for tokens that no
-        other token may attend to (e.g. tokens outside the road mask)."""
-        tokens = self.patch_embed(x)  # (batch, d_model, grid_size, grid_size)
-        batch, d_model, gh, gw = tokens.shape
-        tokens = tokens.flatten(2).transpose(1, 2)  # (batch, N, d_model)
-        tokens = tokens + self.pos_embed
-
-        if return_all_layers:
-            layer_outputs = []
-            for layer in self.transformer.layers:
-                tokens = layer(tokens, src_key_padding_mask=key_padding_mask)
-                layer_outputs.append(tokens)
-            return layer_outputs
-
-        tokens = self.transformer(tokens, src_key_padding_mask=key_padding_mask)  # (batch, N, d_model)
-        logits = self.head(tokens)  # (batch, N, 1)
-        return logits.transpose(1, 2).reshape(batch, 1, gh, gw)
-
-
-class ViTLayerFusion(nn.Module):
-    """Combines L spatial feature maps (one per transformer layer, e.g.
-    H_1..H_4) via a learned, per-pixel softmax gate over which layer to trust:
-
-        G = softmax(Conv_1x1([H_1, H_2, H_3, H_4]))   # (batch, L, H, W)
-        H_fused = sum_i G_i * H_i
-    """
-
-    def __init__(self, num_layers, d_model):
-        super().__init__()
-        self.gate = nn.Conv2d(num_layers * d_model, num_layers, kernel_size=1)
-
-    def forward(self, layer_features):
-        """layer_features: list of L tensors, each (batch, d_model, H, W)."""
-        stacked = torch.stack(layer_features, dim=1)  # (batch, L, d_model, H, W)
-        concatenated = torch.cat(layer_features, dim=1)  # (batch, L*d_model, H, W)
-        gate_weights = self.gate(concatenated).softmax(dim=1)  # (batch, L, H, W), sums to 1 over L
-        return (gate_weights.unsqueeze(2) * stacked).sum(dim=1)  # (batch, d_model, H, W)
+from models.cnn_based_models import ConvNeXtMultiScaleEncoder, FPNDecoder, UNetDecoder
+from models.swin_transformer import SwinTransformer, SwinTransformerHierarchical
+from models.vision_transformer import VisionTransformer, ViTLayerFusion
 
 
 class HeatmapRegressor(nn.Module):
@@ -276,19 +65,24 @@ class HeatmapRegressor(nn.Module):
     """
 
     def __init__(self, use_segmentation_channel=True, fpn_channels=256,
-                 score_max=10.0, pretrained=True,
-                 use_vit_skip_connections=False,
+                 score_max=10.0, 
+                 pretrained=True,
+                 mask_non_road_tokens=False,
                  use_encoder_decoder=False,
                  use_unet_decoder=False,
-                 mask_non_road_tokens=True,
-                 patch_token_transformer=True,
-                 use_swin_transformer=True,
+                 use_vit_skip_connections=False,
+                 use_swin_transformer=False,
+                 use_swin_hierarchical=False,
+                 pretrained_vit=True,
+                 pretrained_swin=False,
                  grid_size=56, transformer_d_model=256, transformer_heads=8, transformer_layers=4):
         super().__init__()
         self.use_encoder_decoder = use_encoder_decoder
         self.use_unet_decoder = use_unet_decoder
-        self.patch_token_transformer = patch_token_transformer
         self.use_swin_transformer = use_swin_transformer
+        self.use_swin_hierarchical = use_swin_hierarchical
+        self.pretrained_vit = pretrained_vit
+        self.pretrained_swin = pretrained_swin
         self.use_segmentation_channel = use_segmentation_channel
         self.score_max = score_max
         self.use_vit_skip_connections = use_vit_skip_connections
@@ -303,21 +97,40 @@ class HeatmapRegressor(nn.Module):
 
         in_channels = 4 if use_segmentation_channel else 3
         if self.use_encoder_decoder:
-            self.encoder = ConvNeXtMultiScaleEncoder(in_channels=in_channels, pretrained=pretrained)
+            if use_swin_hierarchical:
+                self.encoder = SwinTransformerHierarchical(in_channels=in_channels)
+            else:
+                self.encoder = ConvNeXtMultiScaleEncoder(in_channels=in_channels, pretrained=pretrained)
             if use_unet_decoder:
                 self.decoder = UNetDecoder(self.encoder.out_channels, decoder_channels=fpn_channels)
             else:
                 self.decoder = FPNDecoder(self.encoder.out_channels, fpn_channels=fpn_channels)
         self.head = nn.Conv2d(fpn_channels, 1, kernel_size=1)
 
-        transformer_cls = SwinTransformer if use_swin_transformer else VisionTransformer
-        self.patch_transformer = transformer_cls(
+        transformer_kwargs = dict(
             in_channels=in_channels, grid_size=grid_size, d_model=transformer_d_model,
             num_heads=transformer_heads, num_layers=transformer_layers,
         )
+        if use_swin_transformer:
+            # pretrained_swin: torchvision Swin-T stage-1 weights (see SwinTransformer);
+            # not downloaded when load_checkpoint rebuilds the model (pretrained=False)
+            self.patch_transformer = SwinTransformer(
+                **transformer_kwargs, pretrained=pretrained_swin, load_pretrained_weights=pretrained,
+            )
+        else:
+            # pretrained_vit: ViT weights from Hugging Face (see VisionTransformer);
+            # `pretrained` is False when load_checkpoint rebuilds the model, so
+            # the weights aren't downloaded just to be overwritten
+            self.patch_transformer = VisionTransformer(
+                **transformer_kwargs, pretrained=pretrained_vit, load_pretrained_weights=pretrained,
+            )
         if use_vit_skip_connections:
-            self.vit_skip_fusion = ViTLayerFusion(num_layers=transformer_layers, d_model=transformer_d_model)
-            self.vit_skip_head = nn.Conv2d(transformer_d_model, 1, kernel_size=1)
+            # a pretrained ViT brings its own width/depth, which may differ
+            # from transformer_d_model/transformer_layers
+            vit_d_model = getattr(self.patch_transformer, "d_model", transformer_d_model)
+            vit_layers = getattr(self.patch_transformer, "num_layers", transformer_layers)
+            self.vit_skip_fusion = ViTLayerFusion(num_layers=vit_layers, d_model=vit_d_model)
+            self.vit_skip_head = nn.Conv2d(vit_d_model, 1, kernel_size=1)
 
     def forward(self, pixel_values, segmentation,
                 labels=None,
@@ -356,16 +169,10 @@ class HeatmapRegressor(nn.Module):
         else:
             model_input = pixel_values
 
-        if self.patch_token_transformer:
+        if not self.use_encoder_decoder:
             key_padding_mask = None
             if self.mask_non_road_tokens:
-                # a token is kept if any of its patch's pixels is on the road;
-                # a sample with no road at all keeps every token (an all-masked
-                # row would make the attention softmax NaN)
-                patch = height // self.patch_transformer.grid_size
-                coverage = F.avg_pool2d(segmentation.unsqueeze(1), kernel_size=patch, stride=patch).flatten(1)  # (batch, N)
-                key_padding_mask = coverage <= 0
-                key_padding_mask[key_padding_mask.all(dim=1)] = False
+                key_padding_mask = _token_padding_mask(segmentation, self.patch_transformer.grid_size)
 
             if self.use_vit_skip_connections:
                 grid = self.patch_transformer.grid_size
@@ -378,8 +185,13 @@ class HeatmapRegressor(nn.Module):
                 logits = self.vit_skip_head(fused)  # (batch, 1, grid, grid)
             else:
                 logits = self.patch_transformer(model_input, key_padding_mask=key_padding_mask)  # (batch, 1, grid_size, grid_size)
-        if self.use_encoder_decoder:
-            features = self.encoder(model_input)
+        elif self.use_encoder_decoder:
+            if self.use_swin_hierarchical:
+                # first Swin stage is a (height/4) x (width/4) token grid
+                key_padding_mask = _token_padding_mask(segmentation, height // 4) if self.mask_non_road_tokens else None
+                features = self.encoder(model_input, key_padding_mask=key_padding_mask)
+            else:
+                features = self.encoder(model_input)
             decoded = self.decoder(features)
             logits = self.head(decoded)
         logits = F.interpolate(logits, size=(height, width), mode="bilinear", align_corners=False)
@@ -396,6 +208,18 @@ class HeatmapRegressor(nn.Module):
         return loss, preds, heatmap
 
 
+def _token_padding_mask(segmentation, grid):
+    """(batch, H, W) road mask -> (batch, grid^2) bool key_padding_mask, True
+    for tokens to ignore. A token is kept if any of its patch's pixels is on
+    the road; a sample with no road at all keeps every token (an all-masked
+    row would make the attention softmax NaN)."""
+    patch = segmentation.shape[-2] // grid
+    coverage = F.avg_pool2d(segmentation.unsqueeze(1), kernel_size=patch, stride=patch).flatten(1)  # (batch, N)
+    key_padding_mask = coverage <= 0
+    key_padding_mask[key_padding_mask.all(dim=1)] = False
+    return key_padding_mask
+
+
 def save_checkpoint(model, image_processor, path):
     """Save model weights (state_dict) and the image processor to `path`,
     mirroring model.py's save_checkpoint for SnowCoverageRegressor."""
@@ -408,6 +232,10 @@ def save_checkpoint(model, image_processor, path):
         "use_vit_skip_connections": model.use_vit_skip_connections,
         "mask_non_road_tokens": model.mask_non_road_tokens,
         "use_swin_transformer": model.use_swin_transformer,
+        "use_swin_hierarchical": model.use_swin_hierarchical,
+        "pretrained_vit": model.pretrained_vit,
+        "pretrained_swin": model.pretrained_swin,
+        "use_encoder_decoder": model.use_encoder_decoder,
         "grid_size": model.grid_size,
         "transformer_d_model": model.transformer_d_model,
         "transformer_heads": model.transformer_heads,
@@ -432,6 +260,10 @@ def load_checkpoint(path, device):
         # False for checkpoints saved before this option existed (trained without it)
         mask_non_road_tokens=checkpoint.get("mask_non_road_tokens", False),
         use_swin_transformer=checkpoint.get("use_swin_transformer", False),
+        use_swin_hierarchical=checkpoint.get("use_swin_hierarchical", False),
+        pretrained_vit=checkpoint.get("pretrained_vit", False),
+        pretrained_swin=checkpoint.get("pretrained_swin", False),
+        use_encoder_decoder=checkpoint.get("use_encoder_decoder", False),
         grid_size=checkpoint.get("grid_size", 8),
         transformer_d_model=checkpoint.get("transformer_d_model", 256),
         transformer_heads=checkpoint.get("transformer_heads", 8),
