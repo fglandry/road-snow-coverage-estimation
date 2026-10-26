@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 from transformers import AutoImageProcessor, AutoModel
 
-from patch_model import PatchRegressor
+from models.patch_model import PatchRegressor
 from time_embeddings import TimeEmbedding
 from utils.patch_viz import visualize_patches_batch
 

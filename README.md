@@ -1,12 +1,14 @@
 # road-snow-coverage-estimation
 
 Estimates how much snow covers the road in road-camera images. The heatmap model
-([heatmap_model.py](heatmap_model.py)) predicts a per-pixel snow-level map (0–10). Its score
+([models/heatmap_model.py](models/heatmap_model.py)) predicts a per-pixel snow-level map (0–10). Its score
 for an image is the average of that map over the segmented road area.
 
 By default the heatmap model uses a vision transformer, `PatchTokenTransformer`:
 - it splits the 224×224 input into a 56×56 grid of 4×4-pixel patch tokens
 - a 4-layer transformer encoder (d_model 256, 8 heads) processes the tokens
+- **tokens outside the road mask are left out of attention (`mask_non_road_tokens=True`,
+  the default), so road tokens only attend to other road tokens**
 - the transformer is trained from scratch
 - each layer's output is combined by a learned per-pixel gate (`ViTLayerFusion`) and
   projected to one snow logit per patch
