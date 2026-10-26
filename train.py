@@ -21,10 +21,10 @@ from tqdm import tqdm
 from transformers import AutoImageProcessor
 
 from dataset import RoadSnowDataset, collate_batch
-from heatmap_model import HeatmapRegressor
-from heatmap_model import load_checkpoint as load_heatmap_checkpoint, save_checkpoint as save_heatmap_checkpoint
-from model import SnowCoverageRegressor, SnowCoverageEmbeddingRegressor
-from model import load_checkpoint, save_checkpoint
+from models.heatmap_model import HeatmapRegressor
+from models.heatmap_model import load_checkpoint as load_heatmap_checkpoint, save_checkpoint as save_heatmap_checkpoint
+from models.model import SnowCoverageRegressor, SnowCoverageEmbeddingRegressor
+from models.model import load_checkpoint, save_checkpoint
 from utils.attention_viz import visualize_temporal_attention
 from utils.heatmap_viz import visualize_heatmaps
 from utils.patch_predictions_viz import visualize_patch_predictions
@@ -200,7 +200,7 @@ def main():
     parser.add_argument("--history-len", type=int, default=7, help="Number of past frames to feed the model alongside the current one")
     parser.add_argument("--output-dir", default="checkpoints", help="Where to save checkpoints (best, and per-epoch if --save-every-epoch)")
     parser.add_argument("--save-every-epoch", action="store_true", help="In addition to the best checkpoint, save one at the end of every epoch to <run_dir>/epoch_<N>")
-    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--dropout", type=float, default=0.0, help="Dropout probability used in temporal_encoder and the post-backbone projection layers (proj, applied after _encode; segmentation_proj, applied after _encode_segmentation)")

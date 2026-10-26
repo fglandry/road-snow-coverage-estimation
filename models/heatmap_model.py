@@ -20,6 +20,8 @@ import torch.nn.functional as F
 from torchvision.models import ConvNeXt_Tiny_Weights, convnext_tiny
 from transformers import AutoImageProcessor
 
+from models.swin_transformer import SwinTransformer
+
 
 def _expand_stem_conv(conv):
     """Returns a new Conv2d with one extra input channel appended, copying the
@@ -148,7 +150,7 @@ class UNetDecoder(nn.Module):
         return x  # finest (stride-4) level only
 
 
-class PatchTokenTransformer(nn.Module):
+class VisionTransformer(nn.Module):
     """Alternative to the CNN-encoder + FPN/U-Net decoder: patchifies the
     image into a grid_size x grid_size token grid (X, a strided conv, ViT
     style), runs a transformer encoder over the tokens (X'), then projects
@@ -176,20 +178,61 @@ class PatchTokenTransformer(nn.Module):
             d_model=d_model, nhead=num_heads, dim_feedforward=d_model * 4,
             dropout=dropout, batch_first=True,
         )
-        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+        # enable_nested_tensor=False: otherwise the eval-mode fast path zeroes
+        # out padded (masked) tokens' outputs while train mode doesn't
+        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers, enable_nested_tensor=False)
         self.head = nn.Linear(d_model, 1)
 
-    def forward(self, x):
-        """x: (batch, in_channels, image_size, image_size). Returns logits:
-        (batch, 1, grid_size, grid_size)."""
+    def forward(self, x, return_all_layers=False, key_padding_mask=None):
+        """x: (batch, in_channels, image_size, image_size).
+
+        return_all_layers=False (default): returns logits, (batch, 1,
+        grid_size, grid_size).
+
+        return_all_layers=True: skips the final head and instead returns the
+        list of every transformer layer's own token output (each (batch, N,
+        d_model)), for use_vit_skip_connections -- manually looping
+        self.transformer.layers rather than calling self.transformer(tokens)
+        as a whole gives identical per-layer values (self.transformer has no
+        final norm, so this changes nothing about the final-layer result).
+
+        key_padding_mask: optional (batch, N) bool, True for tokens that no
+        other token may attend to (e.g. tokens outside the road mask)."""
         tokens = self.patch_embed(x)  # (batch, d_model, grid_size, grid_size)
         batch, d_model, gh, gw = tokens.shape
         tokens = tokens.flatten(2).transpose(1, 2)  # (batch, N, d_model)
         tokens = tokens + self.pos_embed
 
-        tokens = self.transformer(tokens)  # (batch, N, d_model)
+        if return_all_layers:
+            layer_outputs = []
+            for layer in self.transformer.layers:
+                tokens = layer(tokens, src_key_padding_mask=key_padding_mask)
+                layer_outputs.append(tokens)
+            return layer_outputs
+
+        tokens = self.transformer(tokens, src_key_padding_mask=key_padding_mask)  # (batch, N, d_model)
         logits = self.head(tokens)  # (batch, N, 1)
         return logits.transpose(1, 2).reshape(batch, 1, gh, gw)
+
+
+class ViTLayerFusion(nn.Module):
+    """Combines L spatial feature maps (one per transformer layer, e.g.
+    H_1..H_4) via a learned, per-pixel softmax gate over which layer to trust:
+
+        G = softmax(Conv_1x1([H_1, H_2, H_3, H_4]))   # (batch, L, H, W)
+        H_fused = sum_i G_i * H_i
+    """
+
+    def __init__(self, num_layers, d_model):
+        super().__init__()
+        self.gate = nn.Conv2d(num_layers * d_model, num_layers, kernel_size=1)
+
+    def forward(self, layer_features):
+        """layer_features: list of L tensors, each (batch, d_model, H, W)."""
+        stacked = torch.stack(layer_features, dim=1)  # (batch, L, d_model, H, W)
+        concatenated = torch.cat(layer_features, dim=1)  # (batch, L*d_model, H, W)
+        gate_weights = self.gate(concatenated).softmax(dim=1)  # (batch, L, H, W), sums to 1 over L
+        return (gate_weights.unsqueeze(2) * stacked).sum(dim=1)  # (batch, d_model, H, W)
 
 
 class HeatmapRegressor(nn.Module):
@@ -209,23 +252,48 @@ class HeatmapRegressor(nn.Module):
     decoders have different state_dict keys/shapes.
 
     forward's `patch_token_transformer` switches to an entirely different
-    pipeline instead of the CNN encoder + FPN/U-Net decoder: PatchTokenTransformer
+    pipeline instead of the CNN encoder + FPN/U-Net decoder: VisionTransformer
     (see its docstring) produces a coarse grid_size x grid_size grid of logits
     directly, which is then upsampled to the full H x W the same way the CNN
     path's logits are -- so the output heatmap keeps the same (H, W) shape
     either way. Both pipelines are always built (it's a forward-time switch,
     not a construction-time one), so either can be used from the same instance.
+
+    use_vit_skip_connections=True changes how the patch_token_transformer path
+    (above) gets its logits: instead of just the transformer's final layer,
+    every layer's own token output is reshaped to a (batch, d_model, grid_size,
+    grid_size) map and combined via ViTLayerFusion's learned per-pixel softmax
+    gate (see its docstring) before a dedicated 1x1 conv head. A construction-
+    time choice (unlike patch_token_transformer), since it decides whether
+    vit_skip_fusion/vit_skip_head are even built -- persisted through
+    save/load_checkpoint for the same reason as use_unet_decoder.
+
+    use_swin_transformer=True builds SwinTransformer (models/swin_transformer.py,
+    shifted-window attention) as self.patch_transformer instead of
+    VisionTransformer (global attention). The two are interchangeable: same
+    inputs, outputs and key_padding_mask handling -- persisted through
+    save/load_checkpoint since their state_dict keys differ.
     """
 
     def __init__(self, use_segmentation_channel=True, fpn_channels=256,
                  score_max=10.0, pretrained=True,
-                 use_unet_decoder=True,
+                 use_vit_skip_connections=False,
+                 use_encoder_decoder=False,
+                 use_unet_decoder=False,
+                 mask_non_road_tokens=True,
+                 patch_token_transformer=True,
+                 use_swin_transformer=True,
                  grid_size=56, transformer_d_model=256, transformer_heads=8, transformer_layers=4):
         super().__init__()
+        self.use_encoder_decoder = use_encoder_decoder
+        self.use_unet_decoder = use_unet_decoder
+        self.patch_token_transformer = patch_token_transformer
+        self.use_swin_transformer = use_swin_transformer
         self.use_segmentation_channel = use_segmentation_channel
         self.score_max = score_max
-        self.use_unet_decoder = use_unet_decoder
-        # PatchTokenTransformer's shape-determining hyperparameters, kept as
+        self.use_vit_skip_connections = use_vit_skip_connections
+        self.mask_non_road_tokens = mask_non_road_tokens
+        # VisionTransformer's shape-determining hyperparameters, kept as
         # attributes (like the others above) so save_checkpoint can persist
         # them -- needed for load_checkpoint to reconstruct matching shapes
         self.grid_size = grid_size
@@ -234,22 +302,26 @@ class HeatmapRegressor(nn.Module):
         self.transformer_layers = transformer_layers
 
         in_channels = 4 if use_segmentation_channel else 3
-        self.encoder = ConvNeXtMultiScaleEncoder(in_channels=in_channels, pretrained=pretrained)
-        if use_unet_decoder:
-            self.decoder = UNetDecoder(self.encoder.out_channels, decoder_channels=fpn_channels)
-        else:
-            self.decoder = FPNDecoder(self.encoder.out_channels, fpn_channels=fpn_channels)
+        if self.use_encoder_decoder:
+            self.encoder = ConvNeXtMultiScaleEncoder(in_channels=in_channels, pretrained=pretrained)
+            if use_unet_decoder:
+                self.decoder = UNetDecoder(self.encoder.out_channels, decoder_channels=fpn_channels)
+            else:
+                self.decoder = FPNDecoder(self.encoder.out_channels, fpn_channels=fpn_channels)
         self.head = nn.Conv2d(fpn_channels, 1, kernel_size=1)
 
-        self.patch_transformer = PatchTokenTransformer(
+        transformer_cls = SwinTransformer if use_swin_transformer else VisionTransformer
+        self.patch_transformer = transformer_cls(
             in_channels=in_channels, grid_size=grid_size, d_model=transformer_d_model,
             num_heads=transformer_heads, num_layers=transformer_layers,
         )
+        if use_vit_skip_connections:
+            self.vit_skip_fusion = ViTLayerFusion(num_layers=transformer_layers, d_model=transformer_d_model)
+            self.vit_skip_head = nn.Conv2d(transformer_d_model, 1, kernel_size=1)
 
     def forward(self, pixel_values, segmentation,
                 labels=None,
                 mask_image=False,
-                patch_token_transformer=True,
                 **kwargs):
         """pixel_values: (batch, 3, H, W). segmentation: (batch, H, W), road
         mask with values in [0, 1]. labels: (batch,) global snow-coverage
@@ -264,7 +336,7 @@ class HeatmapRegressor(nn.Module):
             independent of use_segmentation_channel, which only controls
             whether the mask is also concatenated as an extra input channel.
 
-        patch_token_transformer: if True, use PatchTokenTransformer (a coarse
+        patch_token_transformer: if True, use VisionTransformer (a coarse
             grid_size x grid_size patch-token transformer) instead of the CNN
             encoder + FPN/U-Net decoder. Either way the final heatmap is
             upsampled to the same (H, W) as pixel_values.
@@ -284,9 +356,29 @@ class HeatmapRegressor(nn.Module):
         else:
             model_input = pixel_values
 
-        if patch_token_transformer:
-            logits = self.patch_transformer(model_input)  # (batch, 1, grid_size, grid_size)
-        else:
+        if self.patch_token_transformer:
+            key_padding_mask = None
+            if self.mask_non_road_tokens:
+                # a token is kept if any of its patch's pixels is on the road;
+                # a sample with no road at all keeps every token (an all-masked
+                # row would make the attention softmax NaN)
+                patch = height // self.patch_transformer.grid_size
+                coverage = F.avg_pool2d(segmentation.unsqueeze(1), kernel_size=patch, stride=patch).flatten(1)  # (batch, N)
+                key_padding_mask = coverage <= 0
+                key_padding_mask[key_padding_mask.all(dim=1)] = False
+
+            if self.use_vit_skip_connections:
+                grid = self.patch_transformer.grid_size
+                layer_tokens = self.patch_transformer(model_input, return_all_layers=True, key_padding_mask=key_padding_mask)  # L x (batch, N, d_model)
+                layer_maps = [
+                    tok.transpose(1, 2).reshape(tok.shape[0], -1, grid, grid)  # (batch, d_model, grid, grid)
+                    for tok in layer_tokens
+                ]
+                fused = self.vit_skip_fusion(layer_maps)  # (batch, d_model, grid, grid)
+                logits = self.vit_skip_head(fused)  # (batch, 1, grid, grid)
+            else:
+                logits = self.patch_transformer(model_input, key_padding_mask=key_padding_mask)  # (batch, 1, grid_size, grid_size)
+        if self.use_encoder_decoder:
             features = self.encoder(model_input)
             decoded = self.decoder(features)
             logits = self.head(decoded)
@@ -313,6 +405,9 @@ def save_checkpoint(model, image_processor, path):
         "use_segmentation_channel": model.use_segmentation_channel,
         "score_max": model.score_max,
         "use_unet_decoder": model.use_unet_decoder,
+        "use_vit_skip_connections": model.use_vit_skip_connections,
+        "mask_non_road_tokens": model.mask_non_road_tokens,
+        "use_swin_transformer": model.use_swin_transformer,
         "grid_size": model.grid_size,
         "transformer_d_model": model.transformer_d_model,
         "transformer_heads": model.transformer_heads,
@@ -333,6 +428,10 @@ def load_checkpoint(path, device):
         use_segmentation_channel=checkpoint.get("use_segmentation_channel", True),
         score_max=checkpoint.get("score_max", 10.0),
         use_unet_decoder=checkpoint.get("use_unet_decoder", True),
+        use_vit_skip_connections=checkpoint.get("use_vit_skip_connections", True),
+        # False for checkpoints saved before this option existed (trained without it)
+        mask_non_road_tokens=checkpoint.get("mask_non_road_tokens", False),
+        use_swin_transformer=checkpoint.get("use_swin_transformer", False),
         grid_size=checkpoint.get("grid_size", 8),
         transformer_d_model=checkpoint.get("transformer_d_model", 256),
         transformer_heads=checkpoint.get("transformer_heads", 8),

@@ -11,7 +11,7 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader
 
-from model import load_checkpoint
+from models.model import load_checkpoint
 from train import DATASET_DIR, RAW_DATASET_DIR, RoadSnowDataset, run_epoch
 
 

@@ -20,7 +20,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from dataset import collate_batch
-from model import downsample_indices
+from models.model import downsample_indices
 
 
 @contextmanager

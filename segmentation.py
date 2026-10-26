@@ -37,7 +37,7 @@ from transformers import AutoImageProcessor, AutoModelForSemanticSegmentation
 from tqdm import tqdm
 
 from dataset import parse_camera_and_timestamp
-from firefly_model import FireflyConfigRGB, FireflyForSemanticSegmentationRGB
+from models.firefly_model import FireflyConfigRGB, FireflyForSemanticSegmentationRGB
 
 RAW_DATASET_DIR = Path(__file__).resolve().parent / "dataset" / "dataset"
 SEGMENTED_DIR = Path(__file__).resolve().parent / "dataset" / "segmented"
