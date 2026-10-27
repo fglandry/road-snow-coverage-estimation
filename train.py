@@ -210,7 +210,11 @@ def main():
     parser.add_argument("--output-dir", default="checkpoints", help="Where to save checkpoints (best, and per-epoch if --save-every-epoch)")
     parser.add_argument("--save-every-epoch", action="store_true", help="In addition to the best checkpoint, save one at the end of every epoch to <run_dir>/epoch_<N>")
     parser.add_argument("--epochs", type=int, default=30)
+<<<<<<< HEAD
     parser.add_argument("--batch-size", type=int, default=8)
+=======
+    parser.add_argument("--batch-size", type=int, default=1)
+>>>>>>> main
     parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--dropout", type=float, default=0.0, help="Dropout probability used in temporal_encoder and the post-backbone projection layers (proj, applied after _encode; segmentation_proj, applied after _encode_segmentation)")
     parser.add_argument("--use-patch-regressor", action="store_true", help="Run a separate small ViT (PatchRegressor, patch_model.py) over every non-overlapping --patch-size patch of the current frame that lies fully inside the segmentation mask; the average patch score is blended into preds by --patch-regressor-weight")
