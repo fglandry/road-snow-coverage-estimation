@@ -62,10 +62,20 @@ class SnowCoverageRegressor(nn.Module):
     frame is more recent) before regressing off the current frame's output.
     """
 
-    def __init__(self, backbone_name, history_len, num_heads=8, num_layers=2, pretrained_backbone=None, use_segmentation_channel=False, pretrained_segmentation_backbone=None, dropout=0.0,
-                 use_patch_regressor=False, patch_regressor_backbone=None, patch_size=112, patch_regressor_weight=0.3, patch_coverage_threshold=0.99, max_patches_per_image=None, patch_regressor_batch_size=None,
-                 patch_regressor_only=False, pretrained_patch_regressor=None, pretrained_model=None,
-                 patch_size_2=None, pretrained_patch_regressor_2=None):
+    def __init__(self, backbone_name, history_len, num_heads=8, num_layers=2,
+                 pretrained_backbone="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260829_130505/best",
+                 use_segmentation_channel=False,
+                 pretrained_segmentation_backbone="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260905_134326_segmented/best",
+                 dropout=0.0,
+                 use_patch_regressor=False, patch_regressor_backbone="facebook/convnext-tiny-224", patch_size=16, patch_regressor_weight=0.3, patch_coverage_threshold=0.99, max_patches_per_image=96, patch_regressor_batch_size=16,
+                 patch_regressor_only=False,
+                 pretrained_patch_regressor=None,  # e.g. /home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260910_184802_16px_patch/best
+                 pretrained_model="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260911_101253_seq_base/best",
+                 patch_size_2=None, pretrained_patch_regressor_2=None,
+                 add_segmentation_to_sequence=False,
+                 add_segmentation_history_to_sequence=False,
+                 segmentation_history_downsample_ratio=1,
+                 skip_history_pixel_values=False):
         super().__init__()
         if patch_regressor_only and not use_patch_regressor:
             raise ValueError("patch_regressor_only=True requires use_patch_regressor=True")
@@ -76,6 +86,12 @@ class SnowCoverageRegressor(nn.Module):
         self.backbone = AutoModel.from_pretrained(backbone_name)
         self.segmentation_backbone = AutoModel.from_pretrained(backbone_name)
         self.dropout = dropout
+        # sequence-building options, used by forward unless overridden there;
+        # persisted through save/load_checkpoint
+        self.add_segmentation_to_sequence = add_segmentation_to_sequence
+        self.add_segmentation_history_to_sequence = add_segmentation_history_to_sequence
+        self.segmentation_history_downsample_ratio = segmentation_history_downsample_ratio
+        self.skip_history_pixel_values = skip_history_pixel_values
 
         # applied (in forward) to whichever patches of the current frame lie
         # fully inside the segmentation mask; a completely separate small ViT,
@@ -220,13 +236,22 @@ class SnowCoverageRegressor(nn.Module):
 
     def forward(self, pixel_values, history_pixel_values, timestamps, segmentation, segmentation_history=None,
                 labels=None,
-                add_segmentation_to_sequence=False,
-                add_segmentation_history_to_sequence=False,
-                segmentation_history_downsample_ratio=1,
-                skip_history_pixel_values=False,
+                add_segmentation_to_sequence=None,
+                add_segmentation_history_to_sequence=None,
+                segmentation_history_downsample_ratio=None,
+                skip_history_pixel_values=None,
                 debug=False,
                 combine_with_attention=True,
                 combine_with_consensus=False):
+        # None: use the value given to the constructor
+        if add_segmentation_to_sequence is None:
+            add_segmentation_to_sequence = self.add_segmentation_to_sequence
+        if add_segmentation_history_to_sequence is None:
+            add_segmentation_history_to_sequence = self.add_segmentation_history_to_sequence
+        if segmentation_history_downsample_ratio is None:
+            segmentation_history_downsample_ratio = self.segmentation_history_downsample_ratio
+        if skip_history_pixel_values is None:
+            skip_history_pixel_values = self.skip_history_pixel_values
 
         if self.patch_regressor_only:
             # skips self.backbone/self.segmentation_backbone/self.temporal_encoder/
@@ -608,6 +633,10 @@ def save_checkpoint(model, image_processor, path):
         "max_patches_per_image": getattr(model, "max_patches_per_image", None),
         "patch_regressor_only": getattr(model, "patch_regressor_only", False),
         "patch_size_2": getattr(model, "patch_size_2", None),
+        "add_segmentation_to_sequence": getattr(model, "add_segmentation_to_sequence", False),
+        "add_segmentation_history_to_sequence": getattr(model, "add_segmentation_history_to_sequence", False),
+        "segmentation_history_downsample_ratio": getattr(model, "segmentation_history_downsample_ratio", 1),
+        "skip_history_pixel_values": getattr(model, "skip_history_pixel_values", False),
         "state_dict": model.state_dict(),
     }
     torch.save(checkpoint, path / "model.pt")
@@ -640,6 +669,12 @@ def load_checkpoint(args, path, device):
             max_patches_per_image=checkpoint.get("max_patches_per_image", None),
             patch_regressor_only=checkpoint.get("patch_regressor_only", False),
             patch_size_2=checkpoint.get("patch_size_2", None),
+            add_segmentation_to_sequence=checkpoint.get("add_segmentation_to_sequence", False),
+            add_segmentation_history_to_sequence=checkpoint.get("add_segmentation_history_to_sequence", False),
+            segmentation_history_downsample_ratio=checkpoint.get("segmentation_history_downsample_ratio", 1),
+            skip_history_pixel_values=checkpoint.get("skip_history_pixel_values", False),
+            # weights come from the checkpoint's state_dict instead
+            pretrained_backbone=None, pretrained_segmentation_backbone=None, pretrained_model=None,
         )
     model.load_state_dict(checkpoint["state_dict"])
     model.to(device)

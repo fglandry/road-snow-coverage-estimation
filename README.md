@@ -82,9 +82,11 @@ python train.py --use-heatmap-regressor \
                 --epochs 100 --batch-size 2 --lr 5e-5 --augment
 ```
 
-- By default the model gets plain RGB. Add `--use-segmentation-channel` to also feed the
-  road mask as a 4th input channel, or `--mask-pixel-values-with-segmentation` to set the
-  pixels outside the road to zero.
+- By default the model gets plain RGB. Set `use_segmentation_channel=True` in
+  `HeatmapRegressor` (`models/heatmap_model.py`) to also feed the road mask as a 4th input
+  channel, or add `--mask-pixel-values-with-segmentation` to set the pixels outside the road
+  to zero.
+- Model options are constructor parameters of `HeatmapRegressor`, not command-line flags.
 - Checkpoints go to `checkpoints/<YYYYmmdd_HHMMSS>/best/`. Add `--save-every-epoch` to also
   keep one checkpoint per epoch.
 - When training ends, the best checkpoint is evaluated on the test split automatically.
@@ -102,5 +104,5 @@ python train.py --use-heatmap-regressor \
 This prints `test_loss` (MSE) and `test_mae` on `dataset/stratified/test`. Add `--debug` to
 also save heatmap visualizations to `<checkpoint>/heatmaps/`.
 
-The input-channel setting is stored in the checkpoint, so you don't need to pass
-`--use-segmentation-channel` when testing, even if the model was trained with it.
+The model options (input channels, transformer type, etc.) are stored in the checkpoint, so
+the model is rebuilt the way it was trained.

@@ -20,10 +20,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoImageProcessor
 
-<<<<<<< HEAD
 from models.model import load_checkpoint as load_regressor_checkpoint
-=======
->>>>>>> main
+from models.model import load_checkpoint as load_regressor_checkpoint
 from models.cnn_based_models import ConvNeXtMultiScaleEncoder, FPNDecoder, UNetDecoder
 from models.swin_transformer import SwinTransformer, SwinTransformerHierarchical
 from models.vision_transformer import VisionTransformer, ViTLayerFusion
@@ -69,19 +67,24 @@ class HeatmapRegressor(nn.Module):
     save/load_checkpoint since their state_dict keys differ.
     """
 
-    def __init__(self, use_segmentation_channel=True, fpn_channels=256,
+    def __init__(self, use_segmentation_channel=False, fpn_channels=256,
                  score_max=10.0, 
-<<<<<<< HEAD
-=======
-                 pretrained=True,
->>>>>>> main
                  mask_non_road_tokens=False,
+                 spread_alpha=0.5,
+                 spread_weight=0.1,
                  use_encoder_decoder=False,
                  use_unet_decoder=False,
                  use_vit_skip_connections=False,
                  use_swin_transformer=False,
                  use_swin_hierarchical=False,
-<<<<<<< HEAD
+                 use_global_encoder_token=True,
+                 global_encoder_checkpoint="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20261026_182201_vit_backbone/best",
+                 train_global_encoder=True,
+                 pretrained=True,
+                 pretrained_vit=True,
+                 pretrained_swin=False,
+                 grid_size=28, transformer_d_model=256, transformer_heads=8, 
+                 transformer_layers=8):
                  use_global_encoder_token=False,
                  global_encoder_checkpoint="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20261026_182201_vit_backbone/best",
                  pretrained=True,
@@ -89,11 +92,6 @@ class HeatmapRegressor(nn.Module):
                  pretrained_swin=False,
                  grid_size=28, transformer_d_model=256, transformer_heads=8, 
                  transformer_layers=4):
-=======
-                 pretrained_vit=True,
-                 pretrained_swin=False,
-                 grid_size=56, transformer_d_model=256, transformer_heads=8, transformer_layers=4):
->>>>>>> main
         super().__init__()
         self.use_encoder_decoder = use_encoder_decoder
         self.use_unet_decoder = use_unet_decoder
@@ -105,6 +103,9 @@ class HeatmapRegressor(nn.Module):
         self.score_max = score_max
         self.use_vit_skip_connections = use_vit_skip_connections
         self.mask_non_road_tokens = mask_non_road_tokens
+        # anti-flatness term added to the loss (see _spread_loss); 0 disables it
+        self.spread_alpha = spread_alpha
+        self.spread_weight = spread_weight
         self.use_global_encoder_token = use_global_encoder_token
         self.global_encoder_checkpoint = global_encoder_checkpoint
         # VisionTransformer's shape-determining hyperparameters, kept as
@@ -151,15 +152,10 @@ class HeatmapRegressor(nn.Module):
             # pretrained_vit: ViT weights from Hugging Face (see VisionTransformer);
             # `pretrained` is False when load_checkpoint rebuilds the model, so
             # the weights aren't downloaded just to be overwritten
-<<<<<<< HEAD
             # use_global_encoder_token: global_token conditions the heatmap as a CLS token
             self.patch_transformer = VisionTransformer(
                 **transformer_kwargs, pretrained=pretrained_vit, load_pretrained_weights=pretrained,
                 cond_dim=self.global_encoder.backbone.config.hidden_size if use_global_encoder_token else None,
-=======
-            self.patch_transformer = VisionTransformer(
-                **transformer_kwargs, pretrained=pretrained_vit, load_pretrained_weights=pretrained,
->>>>>>> main
             )
         if use_vit_skip_connections:
             # a pretrained ViT brings its own width/depth, which may differ
@@ -168,15 +164,18 @@ class HeatmapRegressor(nn.Module):
             vit_layers = getattr(self.patch_transformer, "num_layers", transformer_layers)
             self.vit_skip_fusion = ViTLayerFusion(num_layers=vit_layers, d_model=vit_d_model)
             self.vit_skip_head = nn.Conv2d(vit_d_model, 1, kernel_size=1)
-<<<<<<< HEAD
 
     def train(self, mode=True):
         super().train(mode)
         if self.use_global_encoder_token:
             self.global_encoder.eval()  # frozen: stays in eval mode (no dropout) while training
         return self
-=======
->>>>>>> main
+
+    def train(self, mode=True):
+        super().train(mode)
+        if self.use_global_encoder_token:
+            self.global_encoder.eval()  # frozen: stays in eval mode (no dropout) while training
+        return self
 
     def forward(self, pixel_values, segmentation,
                 labels=None,
@@ -204,7 +203,8 @@ class HeatmapRegressor(nn.Module):
           - heatmap: (batch, H, W) dense snow-level prediction, in [0, score_max]
           - preds: (batch,) heatmap averaged over the segmented (road) area
             only -- 0 for a sample whose mask is entirely empty
-          - loss: MSE between preds and labels, or None if labels is None
+          - loss: MSE between preds and labels (+ spread_weight * the
+            anti-flatness term, see _spread_loss), or None if labels is None
         """
         height, width = pixel_values.shape[-2:]
         if mask_image:
@@ -215,7 +215,6 @@ class HeatmapRegressor(nn.Module):
         else:
             model_input = pixel_values
 
-<<<<<<< HEAD
         global_token = None
         if self.use_global_encoder_token:
             # get global encoder output
@@ -223,8 +222,6 @@ class HeatmapRegressor(nn.Module):
                 global_token = self.global_encoder.encode(pixel_values, segmentation)  # (batch, hidden_size), 768 for ViT-B
                 #global_pred = self.global_encoder.regressor(global_token).squeeze(-1)  # (batch,) its own snow-level prediction
 
-=======
->>>>>>> main
         if not self.use_encoder_decoder:
             key_padding_mask = None
             if self.mask_non_road_tokens:
@@ -240,11 +237,9 @@ class HeatmapRegressor(nn.Module):
                 fused = self.vit_skip_fusion(layer_maps)  # (batch, d_model, grid, grid)
                 logits = self.vit_skip_head(fused)  # (batch, 1, grid, grid)
             else:
-<<<<<<< HEAD
                 logits = self.patch_transformer(model_input, key_padding_mask=key_padding_mask, cond=global_token)  # (batch, 1, grid_size, grid_size)
-=======
-                logits = self.patch_transformer(model_input, key_padding_mask=key_padding_mask)  # (batch, 1, grid_size, grid_size)
->>>>>>> main
+                logits = self.patch_transformer(model_input, key_padding_mask=key_padding_mask, cond=global_token)  # (batch, 1, grid_size, grid_size)
+
         elif self.use_encoder_decoder:
             if self.use_swin_hierarchical:
                 # first Swin stage is a (height/4) x (width/4) token grid
@@ -265,6 +260,9 @@ class HeatmapRegressor(nn.Module):
         if labels is not None:
             loss = F.mse_loss(preds, labels)
             # loss = F.huber_loss(preds, labels, delta=1.0)
+            if self.spread_weight > 0:
+                spread_loss = _spread_loss(heatmap, preds, segmentation, labels, self.score_max, self.spread_alpha)
+                loss = loss + self.spread_weight * spread_loss
         return loss, preds, heatmap
 
 
@@ -280,6 +278,23 @@ def _token_padding_mask(segmentation, grid):
     return key_padding_mask
 
 
+def _spread_loss(heatmap, preds, segmentation, labels, score_max, alpha):
+    """Hinge penalty on heatmaps that are too flat over the road.
+
+    With values in [0, score_max] and road mean y, the largest possible std
+    over the road is sqrt(y * (score_max - y)) -- a perfectly binary map, a
+    fraction y / score_max of the road at score_max and the rest at 0 (e.g.
+    5 for y=5, 0 for y=0 or y=score_max). The target is alpha times that,
+    and only stds *below* the target are penalized (squared hinge): more
+    varied heatmaps cost nothing, and labels 0 / score_max are never
+    penalized."""
+    n_road = segmentation.sum(dim=(1, 2)).clamp(min=1e-6)
+    var = ((heatmap - preds[:, None, None]) ** 2 * segmentation).sum(dim=(1, 2)) / n_road
+    std = var.clamp(min=1e-6).sqrt()  # (batch,) heatmap std over the road
+    target_std = alpha * (labels * (score_max - labels)).clamp(min=0).sqrt()
+    return F.relu(target_std - std).pow(2).mean()
+
+
 def save_checkpoint(model, image_processor, path):
     """Save model weights (state_dict) and the image processor to `path`,
     mirroring model.py's save_checkpoint for SnowCoverageRegressor."""
@@ -291,15 +306,16 @@ def save_checkpoint(model, image_processor, path):
         "use_unet_decoder": model.use_unet_decoder,
         "use_vit_skip_connections": model.use_vit_skip_connections,
         "mask_non_road_tokens": model.mask_non_road_tokens,
+        "spread_alpha": model.spread_alpha,
+        "spread_weight": model.spread_weight,
         "use_swin_transformer": model.use_swin_transformer,
         "use_swin_hierarchical": model.use_swin_hierarchical,
         "pretrained_vit": model.pretrained_vit,
         "pretrained_swin": model.pretrained_swin,
-<<<<<<< HEAD
         "use_global_encoder_token": model.use_global_encoder_token,
         "global_encoder_checkpoint": model.global_encoder_checkpoint,
-=======
->>>>>>> main
+        "use_global_encoder_token": model.use_global_encoder_token,
+        "global_encoder_checkpoint": model.global_encoder_checkpoint,
         "use_encoder_decoder": model.use_encoder_decoder,
         "grid_size": model.grid_size,
         "transformer_d_model": model.transformer_d_model,
@@ -324,15 +340,16 @@ def load_checkpoint(path, device):
         use_vit_skip_connections=checkpoint.get("use_vit_skip_connections", True),
         # False for checkpoints saved before this option existed (trained without it)
         mask_non_road_tokens=checkpoint.get("mask_non_road_tokens", False),
+        spread_alpha=checkpoint.get("spread_alpha", 0.5),
+        spread_weight=checkpoint.get("spread_weight", 0.0),
         use_swin_transformer=checkpoint.get("use_swin_transformer", False),
         use_swin_hierarchical=checkpoint.get("use_swin_hierarchical", False),
         pretrained_vit=checkpoint.get("pretrained_vit", False),
         pretrained_swin=checkpoint.get("pretrained_swin", False),
-<<<<<<< HEAD
         use_global_encoder_token=checkpoint.get("use_global_encoder_token", False),
         global_encoder_checkpoint=checkpoint.get("global_encoder_checkpoint"),
-=======
->>>>>>> main
+        use_global_encoder_token=checkpoint.get("use_global_encoder_token", False),
+        global_encoder_checkpoint=checkpoint.get("global_encoder_checkpoint"),
         use_encoder_decoder=checkpoint.get("use_encoder_decoder", False),
         grid_size=checkpoint.get("grid_size", 8),
         transformer_d_model=checkpoint.get("transformer_d_model", 256),
