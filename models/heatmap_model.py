@@ -84,7 +84,7 @@ class HeatmapRegressor(nn.Module):
                  pretrained_vit=True,
                  pretrained_swin=False,
                  grid_size=28, transformer_d_model=256, transformer_heads=8, 
-                 transformer_layers=8):
+                 transformer_layers=4):
         super().__init__()
         self.use_encoder_decoder = use_encoder_decoder
         self.use_unet_decoder = use_unet_decoder
