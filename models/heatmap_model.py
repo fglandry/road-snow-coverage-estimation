@@ -21,6 +21,7 @@ import torch.nn.functional as F
 from transformers import AutoImageProcessor
 
 from models.model import load_checkpoint as load_regressor_checkpoint
+from models.model import load_checkpoint as load_regressor_checkpoint
 from models.cnn_based_models import ConvNeXtMultiScaleEncoder, FPNDecoder, UNetDecoder
 from models.swin_transformer import SwinTransformer, SwinTransformerHierarchical
 from models.vision_transformer import VisionTransformer, ViTLayerFusion
@@ -84,6 +85,13 @@ class HeatmapRegressor(nn.Module):
                  pretrained_swin=False,
                  grid_size=28, transformer_d_model=256, transformer_heads=8, 
                  transformer_layers=8):
+                 use_global_encoder_token=False,
+                 global_encoder_checkpoint="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20261026_182201_vit_backbone/best",
+                 pretrained=True,
+                 pretrained_vit=True,
+                 pretrained_swin=False,
+                 grid_size=28, transformer_d_model=256, transformer_heads=8, 
+                 transformer_layers=4):
         super().__init__()
         self.use_encoder_decoder = use_encoder_decoder
         self.use_unet_decoder = use_unet_decoder
@@ -163,6 +171,12 @@ class HeatmapRegressor(nn.Module):
             self.global_encoder.eval()  # frozen: stays in eval mode (no dropout) while training
         return self
 
+    def train(self, mode=True):
+        super().train(mode)
+        if self.use_global_encoder_token:
+            self.global_encoder.eval()  # frozen: stays in eval mode (no dropout) while training
+        return self
+
     def forward(self, pixel_values, segmentation,
                 labels=None,
                 mask_image=False,
@@ -224,6 +238,8 @@ class HeatmapRegressor(nn.Module):
                 logits = self.vit_skip_head(fused)  # (batch, 1, grid, grid)
             else:
                 logits = self.patch_transformer(model_input, key_padding_mask=key_padding_mask, cond=global_token)  # (batch, 1, grid_size, grid_size)
+                logits = self.patch_transformer(model_input, key_padding_mask=key_padding_mask, cond=global_token)  # (batch, 1, grid_size, grid_size)
+
         elif self.use_encoder_decoder:
             if self.use_swin_hierarchical:
                 # first Swin stage is a (height/4) x (width/4) token grid
@@ -298,6 +314,8 @@ def save_checkpoint(model, image_processor, path):
         "pretrained_swin": model.pretrained_swin,
         "use_global_encoder_token": model.use_global_encoder_token,
         "global_encoder_checkpoint": model.global_encoder_checkpoint,
+        "use_global_encoder_token": model.use_global_encoder_token,
+        "global_encoder_checkpoint": model.global_encoder_checkpoint,
         "use_encoder_decoder": model.use_encoder_decoder,
         "grid_size": model.grid_size,
         "transformer_d_model": model.transformer_d_model,
@@ -328,6 +346,8 @@ def load_checkpoint(path, device):
         use_swin_hierarchical=checkpoint.get("use_swin_hierarchical", False),
         pretrained_vit=checkpoint.get("pretrained_vit", False),
         pretrained_swin=checkpoint.get("pretrained_swin", False),
+        use_global_encoder_token=checkpoint.get("use_global_encoder_token", False),
+        global_encoder_checkpoint=checkpoint.get("global_encoder_checkpoint"),
         use_global_encoder_token=checkpoint.get("use_global_encoder_token", False),
         global_encoder_checkpoint=checkpoint.get("global_encoder_checkpoint"),
         use_encoder_decoder=checkpoint.get("use_encoder_decoder", False),
