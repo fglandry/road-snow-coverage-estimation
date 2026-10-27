@@ -32,16 +32,21 @@ class SnowCoverageEmbeddingRegressor(nn.Module):
             hidden_size = self.backbone.config.hidden_sizes[-1]
             self.regressor = nn.Linear(hidden_size, 1)
 
-    def forward(self, pixel_values, history_pixel_values, timestamps, segmentation,
-                labels=None,
-                **kwargs):
+    def encode(self, pixel_values, segmentation=None):
+        """Pooled global image embedding, (batch, hidden_size) -- the input to
+        self.regressor. Also used by HeatmapRegressor's use_global_encoder_token."""
         if self.use_segmentation_channel:
             pixel_values = torch.cat([pixel_values, segmentation.unsqueeze(1)], dim=1)
         outputs = self.backbone(pixel_values=pixel_values)
         pooled = outputs.pooler_output
         if pooled is None:
             pooled = outputs.last_hidden_state[:, 0]
-        pooled = pooled.flatten(1)
+        return pooled.flatten(1)
+
+    def forward(self, pixel_values, history_pixel_values, timestamps, segmentation,
+                labels=None,
+                **kwargs):
+        pooled = self.encode(pixel_values, segmentation)
         preds = self.regressor(pooled).squeeze(-1)
 
         loss = None
@@ -615,6 +620,13 @@ def load_checkpoint(args, path, device):
     checkpoint = torch.load(path / "model.pt", map_location=device, weights_only=True)
     if args.encoder_only:
         model = SnowCoverageEmbeddingRegressor(checkpoint["backbone_name"], checkpoint.get("use_segmentation_channel", False))
+        if any(not k.startswith(("backbone.", "regressor.")) for k in checkpoint["state_dict"]):
+            # saved by another model class (e.g. SnowCoverageRegressor): only
+            # its backbone fits this model, so self.regressor stays untrained
+            model.backbone.load_state_dict(load_backbone_state_dict(path))
+            print(f"Loaded only the backbone weights from {path} (checkpoint is not an encoder-only model); the regressor head is untrained")
+            model.to(device)
+            return model, AutoImageProcessor.from_pretrained(path)
     else:
         model = SnowCoverageRegressor(
             checkpoint["backbone_name"], checkpoint["history_len"],

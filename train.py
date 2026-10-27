@@ -192,6 +192,15 @@ def train(args, device, model, image_processor):
     best_model, _ = load_model_checkpoint(run_dir / "best", device)
     return best_model, run_dir
 
+def str_to_bool(value):
+    """argparse type for flags passed as true/false (any case; also 1/0, yes/no)."""
+    if value.lower() in ("true", "1", "yes"):
+        return True
+    if value.lower() in ("false", "0", "no"):
+        return False
+    raise argparse.ArgumentTypeError(f"expected true or false, got {value!r}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="google/vit-base-patch16-224-in21k", help="Hugging Face model checkpoint")
@@ -201,7 +210,11 @@ def main():
     parser.add_argument("--output-dir", default="checkpoints", help="Where to save checkpoints (best, and per-epoch if --save-every-epoch)")
     parser.add_argument("--save-every-epoch", action="store_true", help="In addition to the best checkpoint, save one at the end of every epoch to <run_dir>/epoch_<N>")
     parser.add_argument("--epochs", type=int, default=30)
+<<<<<<< HEAD
+    parser.add_argument("--batch-size", type=int, default=8)
+=======
     parser.add_argument("--batch-size", type=int, default=1)
+>>>>>>> main
     parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--dropout", type=float, default=0.0, help="Dropout probability used in temporal_encoder and the post-backbone projection layers (proj, applied after _encode; segmentation_proj, applied after _encode_segmentation)")
     parser.add_argument("--use-patch-regressor", action="store_true", help="Run a separate small ViT (PatchRegressor, patch_model.py) over every non-overlapping --patch-size patch of the current frame that lies fully inside the segmentation mask; the average patch score is blended into preds by --patch-regressor-weight")
@@ -221,7 +234,7 @@ def main():
     parser.add_argument("--augment", action="store_true", help="Apply random data augmentation (horizontal flip, color jitter, small rotation) to pixel_values and history_pixel_values on the train split only; never applied to segmentation or segmentation_history")
     parser.add_argument("--save-loaded-filenames", action="store_true", help="Accumulate every image filename loaded (as a current or historical frame) for the train/val splits each epoch and for the test split after evaluation, writing each to <run_dir>/loaded_filenames_<split>.txt")
     parser.add_argument("--mask-pixel-values-with-segmentation", action="store_true", help="Zero out the parts of pixel_values and history_pixel_values that fall outside the segmentation mask before encoding")
-    parser.add_argument("--encoder-only", default=False)
+    parser.add_argument("--encoder-only", type=str_to_bool, default=False, help="true/false: use the single-frame SnowCoverageEmbeddingRegressor instead of the temporal SnowCoverageRegressor")
     parser.add_argument("--use-heatmap-regressor", action="store_true", help="Use HeatmapRegressor (heatmap_model.py) instead: a ConvNeXt-Tiny + FPN model that predicts a dense per-pixel snow-level map, supervised by averaging it over the segmented (road) area only. Takes priority over --encoder-only; mutually exclusive with the SnowCoverageRegressor-specific flags (--use-patch-regressor, --add-segmentation-to-sequence, etc.), which it silently ignores. Reuses --use-segmentation-channel to choose [RGB, mask] (4ch) vs. mask-zeroed RGB (3ch) as input")
     parser.add_argument("--use-segmentation-channel", action="store_true", help="Feed the segmentation mask as a 4th input channel (alongside RGB) to the backbone(s)")
     parser.add_argument("--add-segmentation-to-sequence", action="store_true", help="Encode the current frame's segmentation mask (via the separate segmentation_backbone) and append it as an extra, non-temporal token in the transformer sequence")

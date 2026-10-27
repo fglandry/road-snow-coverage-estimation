@@ -13,12 +13,17 @@ Architecture: ConvNeXt-Tiny encoder (multi-scale features at strides
 """
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoImageProcessor
 
+<<<<<<< HEAD
+from models.model import load_checkpoint as load_regressor_checkpoint
+=======
+>>>>>>> main
 from models.cnn_based_models import ConvNeXtMultiScaleEncoder, FPNDecoder, UNetDecoder
 from models.swin_transformer import SwinTransformer, SwinTransformerHierarchical
 from models.vision_transformer import VisionTransformer, ViTLayerFusion
@@ -66,16 +71,29 @@ class HeatmapRegressor(nn.Module):
 
     def __init__(self, use_segmentation_channel=True, fpn_channels=256,
                  score_max=10.0, 
+<<<<<<< HEAD
+=======
                  pretrained=True,
+>>>>>>> main
                  mask_non_road_tokens=False,
                  use_encoder_decoder=False,
                  use_unet_decoder=False,
                  use_vit_skip_connections=False,
                  use_swin_transformer=False,
                  use_swin_hierarchical=False,
+<<<<<<< HEAD
+                 use_global_encoder_token=False,
+                 global_encoder_checkpoint="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20261026_182201_vit_backbone/best",
+                 pretrained=True,
+                 pretrained_vit=True,
+                 pretrained_swin=False,
+                 grid_size=28, transformer_d_model=256, transformer_heads=8, 
+                 transformer_layers=4):
+=======
                  pretrained_vit=True,
                  pretrained_swin=False,
                  grid_size=56, transformer_d_model=256, transformer_heads=8, transformer_layers=4):
+>>>>>>> main
         super().__init__()
         self.use_encoder_decoder = use_encoder_decoder
         self.use_unet_decoder = use_unet_decoder
@@ -87,6 +105,8 @@ class HeatmapRegressor(nn.Module):
         self.score_max = score_max
         self.use_vit_skip_connections = use_vit_skip_connections
         self.mask_non_road_tokens = mask_non_road_tokens
+        self.use_global_encoder_token = use_global_encoder_token
+        self.global_encoder_checkpoint = global_encoder_checkpoint
         # VisionTransformer's shape-determining hyperparameters, kept as
         # attributes (like the others above) so save_checkpoint can persist
         # them -- needed for load_checkpoint to reconstruct matching shapes
@@ -96,6 +116,16 @@ class HeatmapRegressor(nn.Module):
         self.transformer_layers = transformer_layers
 
         in_channels = 4 if use_segmentation_channel else 3
+        if use_global_encoder_token and use_swin_transformer and not use_encoder_decoder:
+            raise ValueError("use_global_encoder_token conditions the VisionTransformer through a CLS token; "
+                             "SwinTransformer's windowed attention has no global token slot")
+        if use_global_encoder_token:
+            # pretrained single-frame SnowCoverageEmbeddingRegressor (models/model.py),
+            # frozen: provides a global whole-image embedding in forward
+            self.global_encoder, _ = load_regressor_checkpoint(SimpleNamespace(encoder_only=True), global_encoder_checkpoint, "cpu")
+            self.global_encoder.requires_grad_(False)
+            self.global_encoder.eval()
+
         if self.use_encoder_decoder:
             if use_swin_hierarchical:
                 self.encoder = SwinTransformerHierarchical(in_channels=in_channels)
@@ -121,8 +151,15 @@ class HeatmapRegressor(nn.Module):
             # pretrained_vit: ViT weights from Hugging Face (see VisionTransformer);
             # `pretrained` is False when load_checkpoint rebuilds the model, so
             # the weights aren't downloaded just to be overwritten
+<<<<<<< HEAD
+            # use_global_encoder_token: global_token conditions the heatmap as a CLS token
             self.patch_transformer = VisionTransformer(
                 **transformer_kwargs, pretrained=pretrained_vit, load_pretrained_weights=pretrained,
+                cond_dim=self.global_encoder.backbone.config.hidden_size if use_global_encoder_token else None,
+=======
+            self.patch_transformer = VisionTransformer(
+                **transformer_kwargs, pretrained=pretrained_vit, load_pretrained_weights=pretrained,
+>>>>>>> main
             )
         if use_vit_skip_connections:
             # a pretrained ViT brings its own width/depth, which may differ
@@ -131,6 +168,15 @@ class HeatmapRegressor(nn.Module):
             vit_layers = getattr(self.patch_transformer, "num_layers", transformer_layers)
             self.vit_skip_fusion = ViTLayerFusion(num_layers=vit_layers, d_model=vit_d_model)
             self.vit_skip_head = nn.Conv2d(vit_d_model, 1, kernel_size=1)
+<<<<<<< HEAD
+
+    def train(self, mode=True):
+        super().train(mode)
+        if self.use_global_encoder_token:
+            self.global_encoder.eval()  # frozen: stays in eval mode (no dropout) while training
+        return self
+=======
+>>>>>>> main
 
     def forward(self, pixel_values, segmentation,
                 labels=None,
@@ -169,6 +215,16 @@ class HeatmapRegressor(nn.Module):
         else:
             model_input = pixel_values
 
+<<<<<<< HEAD
+        global_token = None
+        if self.use_global_encoder_token:
+            # get global encoder output
+            with torch.no_grad():
+                global_token = self.global_encoder.encode(pixel_values, segmentation)  # (batch, hidden_size), 768 for ViT-B
+                #global_pred = self.global_encoder.regressor(global_token).squeeze(-1)  # (batch,) its own snow-level prediction
+
+=======
+>>>>>>> main
         if not self.use_encoder_decoder:
             key_padding_mask = None
             if self.mask_non_road_tokens:
@@ -176,7 +232,7 @@ class HeatmapRegressor(nn.Module):
 
             if self.use_vit_skip_connections:
                 grid = self.patch_transformer.grid_size
-                layer_tokens = self.patch_transformer(model_input, return_all_layers=True, key_padding_mask=key_padding_mask)  # L x (batch, N, d_model)
+                layer_tokens = self.patch_transformer(model_input, return_all_layers=True, key_padding_mask=key_padding_mask, cond=global_token)  # L x (batch, N, d_model)
                 layer_maps = [
                     tok.transpose(1, 2).reshape(tok.shape[0], -1, grid, grid)  # (batch, d_model, grid, grid)
                     for tok in layer_tokens
@@ -184,7 +240,11 @@ class HeatmapRegressor(nn.Module):
                 fused = self.vit_skip_fusion(layer_maps)  # (batch, d_model, grid, grid)
                 logits = self.vit_skip_head(fused)  # (batch, 1, grid, grid)
             else:
+<<<<<<< HEAD
+                logits = self.patch_transformer(model_input, key_padding_mask=key_padding_mask, cond=global_token)  # (batch, 1, grid_size, grid_size)
+=======
                 logits = self.patch_transformer(model_input, key_padding_mask=key_padding_mask)  # (batch, 1, grid_size, grid_size)
+>>>>>>> main
         elif self.use_encoder_decoder:
             if self.use_swin_hierarchical:
                 # first Swin stage is a (height/4) x (width/4) token grid
@@ -235,6 +295,11 @@ def save_checkpoint(model, image_processor, path):
         "use_swin_hierarchical": model.use_swin_hierarchical,
         "pretrained_vit": model.pretrained_vit,
         "pretrained_swin": model.pretrained_swin,
+<<<<<<< HEAD
+        "use_global_encoder_token": model.use_global_encoder_token,
+        "global_encoder_checkpoint": model.global_encoder_checkpoint,
+=======
+>>>>>>> main
         "use_encoder_decoder": model.use_encoder_decoder,
         "grid_size": model.grid_size,
         "transformer_d_model": model.transformer_d_model,
@@ -263,6 +328,11 @@ def load_checkpoint(path, device):
         use_swin_hierarchical=checkpoint.get("use_swin_hierarchical", False),
         pretrained_vit=checkpoint.get("pretrained_vit", False),
         pretrained_swin=checkpoint.get("pretrained_swin", False),
+<<<<<<< HEAD
+        use_global_encoder_token=checkpoint.get("use_global_encoder_token", False),
+        global_encoder_checkpoint=checkpoint.get("global_encoder_checkpoint"),
+=======
+>>>>>>> main
         use_encoder_decoder=checkpoint.get("use_encoder_decoder", False),
         grid_size=checkpoint.get("grid_size", 8),
         transformer_d_model=checkpoint.get("transformer_d_model", 256),
