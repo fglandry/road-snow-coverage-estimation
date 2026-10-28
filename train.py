@@ -28,6 +28,7 @@ from models.model import load_checkpoint, save_checkpoint
 from utils.attention_viz import visualize_temporal_attention
 from utils.heatmap_viz import visualize_heatmaps
 from utils.patch_predictions_viz import visualize_patch_predictions
+from utils.teacher_heatmaps import precompute_teacher_heatmaps
 
 DATASET_DIR = Path(__file__).resolve().parent / "dataset" / "stratified"
 RAW_DATASET_DIR = Path(__file__).resolve().parent / "dataset" / "dataset"
@@ -188,6 +189,7 @@ def main():
     parser.add_argument("--encoder-only", type=str_to_bool, default=False, help="true/false: use the single-frame SnowCoverageEmbeddingRegressor instead of the temporal SnowCoverageRegressor")
     parser.add_argument("--use-heatmap-regressor", action="store_true", help="Use HeatmapRegressor (heatmap_model.py) instead, a model that predicts a dense per-pixel snow-level map, supervised by averaging it over the segmented (road) area only. Takes priority over --encoder-only. Its options are HeatmapRegressor's constructor parameters")
     parser.add_argument("--test-only-path", default=None)
+    parser.add_argument("--teacher", default=None, help="Path to a teacher HeatmapRegressor checkpoint dir (e.g. checkpoints/DV_20261027_201109_teacher/best). When set, its heatmaps for every train/val/test image are precomputed to <teacher>/teacher_heatmaps/<split>/ (already-saved ones are skipped)")
     args = parser.parse_args()
 
     if args.encoder_only:
@@ -195,6 +197,13 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
+
+    if args.teacher:
+        precompute_teacher_heatmaps(
+            args.teacher, args.dataset_dir, device,
+            batch_size=args.batch_size, num_workers=args.num_workers,
+            mask_pixel_values_with_segmentation=args.mask_pixel_values_with_segmentation,
+        )
 
     model, image_processor = build_model(args, args.history_len)
     model.to(device)

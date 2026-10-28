@@ -1,0 +1,64 @@
+"""Precomputes a teacher HeatmapRegressor's heatmaps for every image of the
+dataset, so a student can load them from disk instead of running the teacher
+during training (for the teacher pattern correlation loss).
+
+Heatmaps are saved as float16 (H, W) tensors in [0, score_max], one file per
+image, at <teacher_path>/teacher_heatmaps/<split>/<image stem>.pt (see
+teacher_heatmap_path).
+"""
+
+from pathlib import Path
+
+import torch
+from torch.utils.data import DataLoader
+from tqdm import tqdm
+
+from dataset import RoadSnowDataset, collate_batch
+from models.heatmap_model import load_checkpoint as load_heatmap_checkpoint
+
+
+def teacher_heatmap_path(teacher_path, split, image_path):
+    """Where the teacher's heatmap for `image_path` (in `split`) is stored."""
+    return Path(teacher_path) / "teacher_heatmaps" / split / f"{Path(image_path).stem}.pt"
+
+
+def load_teacher(teacher_path, device):
+    """Loads the teacher HeatmapRegressor (frozen, eval mode) and its image processor."""
+    teacher, image_processor = load_heatmap_checkpoint(Path(teacher_path), device)
+    teacher.requires_grad_(False)
+    teacher.eval()
+    return teacher, image_processor
+
+
+@torch.no_grad()
+def precompute_teacher_heatmaps(teacher_path, dataset_dir, device, splits=("train", "val", "test"),
+                                batch_size=8, num_workers=4, mask_pixel_values_with_segmentation=False,
+                                overwrite=False):
+    """Runs the teacher over every image of `splits` (without augmentation)
+    and saves its heatmaps. Images that already have a saved heatmap are
+    skipped unless `overwrite`, so re-running only fills in what's missing."""
+    teacher, image_processor = load_teacher(teacher_path, device)
+    print(f"Loaded teacher from {teacher_path}")
+
+    for split in splits:
+        dataset = RoadSnowDataset(
+            Path(dataset_dir) / split, image_processor, history_len=0,
+            mask_pixel_values_with_segmentation=mask_pixel_values_with_segmentation,
+        )
+        if not overwrite:
+            dataset.paths = [p for p in dataset.paths if not teacher_heatmap_path(teacher_path, split, p).exists()]
+        if not dataset.paths:
+            print(f"  {split}: all teacher heatmaps already saved")
+            continue
+
+        out_dir = teacher_heatmap_path(teacher_path, split, "x").parent
+        out_dir.mkdir(parents=True, exist_ok=True)
+        # shuffle=False: batch i holds dataset.paths[i * batch_size:(i + 1) * batch_size]
+        loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers, collate_fn=collate_batch)
+        start = 0
+        for pixel_values, segmentation, *_ in tqdm(loader, desc=f"teacher heatmaps ({split})", leave=False):
+            _, _, heatmap = teacher(pixel_values=pixel_values.to(device), segmentation=segmentation.to(device))
+            for path, sample_heatmap in zip(dataset.paths[start:start + len(heatmap)], heatmap):
+                torch.save(sample_heatmap.half().cpu(), teacher_heatmap_path(teacher_path, split, path))
+            start += len(heatmap)
+        print(f"  {split}: saved {start} teacher heatmaps to {out_dir}")
