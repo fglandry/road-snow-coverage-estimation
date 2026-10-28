@@ -67,30 +67,29 @@ class HeatmapRegressor(nn.Module):
     save/load_checkpoint since their state_dict keys differ.
     """
 
-    def __init__(self, use_segmentation_channel=False, fpn_channels=256,
+    def __init__(self, 
+                 use_segmentation_channel=False,
                  score_max=10.0, 
                  mask_non_road_tokens=False,
                  spread_alpha=0.5,
-                 spread_weight=0.1,
+                 spread_weight=0.1, # 0.1
+                 smooth_gamma=1.0, # 5.0
+                 smooth_weight=0.2, # 0.2
                  use_encoder_decoder=False,
                  use_unet_decoder=False,
                  use_vit_skip_connections=False,
                  use_swin_transformer=False,
                  use_swin_hierarchical=False,
-                 use_global_encoder_token=True,
-                 global_encoder_checkpoint="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20261026_182201_vit_backbone/best",
-                 train_global_encoder=True,
-                 pretrained=True,
-                 pretrained_vit=True,
-                 pretrained_swin=False,
-                 grid_size=28, transformer_d_model=256, transformer_heads=8, 
-                 transformer_layers=8):
                  use_global_encoder_token=False,
                  global_encoder_checkpoint="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20261026_182201_vit_backbone/best",
+                 train_global_encoder=False,
                  pretrained=True,
                  pretrained_vit=True,
                  pretrained_swin=False,
-                 grid_size=28, transformer_d_model=256, transformer_heads=8, 
+                 fpn_channels=256,
+                 grid_size=28, 
+                 transformer_d_model=256, 
+                 transformer_heads=8, 
                  transformer_layers=4):
         super().__init__()
         self.use_encoder_decoder = use_encoder_decoder
@@ -106,6 +105,9 @@ class HeatmapRegressor(nn.Module):
         # anti-flatness term added to the loss (see _spread_loss); 0 disables it
         self.spread_alpha = spread_alpha
         self.spread_weight = spread_weight
+        # edge-aware smoothness term added to the loss (see _smoothness_loss); 0 disables it
+        self.smooth_gamma = smooth_gamma
+        self.smooth_weight = smooth_weight
         self.use_global_encoder_token = use_global_encoder_token
         self.global_encoder_checkpoint = global_encoder_checkpoint
         # VisionTransformer's shape-determining hyperparameters, kept as
@@ -238,7 +240,6 @@ class HeatmapRegressor(nn.Module):
                 logits = self.vit_skip_head(fused)  # (batch, 1, grid, grid)
             else:
                 logits = self.patch_transformer(model_input, key_padding_mask=key_padding_mask, cond=global_token)  # (batch, 1, grid_size, grid_size)
-                logits = self.patch_transformer(model_input, key_padding_mask=key_padding_mask, cond=global_token)  # (batch, 1, grid_size, grid_size)
 
         elif self.use_encoder_decoder:
             if self.use_swin_hierarchical:
@@ -249,6 +250,7 @@ class HeatmapRegressor(nn.Module):
                 features = self.encoder(model_input)
             decoded = self.decoder(features)
             logits = self.head(decoded)
+        grid_logits = logits  # before upsampling, for _smoothness_loss
         logits = F.interpolate(logits, size=(height, width), mode="bilinear", align_corners=False)
         heatmap = torch.sigmoid(logits).squeeze(1) * self.score_max  # (batch, H, W)
 
@@ -263,6 +265,10 @@ class HeatmapRegressor(nn.Module):
             if self.spread_weight > 0:
                 spread_loss = _spread_loss(heatmap, preds, segmentation, labels, self.score_max, self.spread_alpha)
                 loss = loss + self.spread_weight * spread_loss
+            if self.smooth_weight > 0:
+                grid_heatmap = torch.sigmoid(grid_logits).squeeze(1) * self.score_max
+                smooth_loss = _smoothness_loss(grid_heatmap, pixel_values, segmentation, self.score_max, self.smooth_gamma)
+                loss = loss + self.smooth_weight * smooth_loss
         return loss, preds, heatmap
 
 
@@ -295,6 +301,37 @@ def _spread_loss(heatmap, preds, segmentation, labels, score_max, alpha):
     return F.relu(target_std - std).pow(2).mean()
 
 
+def _smoothness_loss(heatmap, pixel_values, segmentation, score_max, gamma):
+    """Edge-aware smoothness: differences between neighboring heatmap values
+    are penalized, weighted by exp(-gamma * |image difference|) -- so the
+    heatmap may change across image edges (a snow patch's border, a tire
+    track) but should stay smooth where the image is uniform. Says nothing
+    about which side of an edge is snowier, and a flat heatmap scores 0, so
+    it's meant to be paired with _spread_loss.
+
+    heatmap: (batch, h, w) at the logit grid's own resolution (e.g. 28x28 for
+    the ViT path) -- pixel_values (batch, 3, H, W) and segmentation (batch, H,
+    W) are average-pooled down to it, since an upsampled heatmap can't hold
+    finer detail anyway. Only neighbor pairs with both cells on the road
+    count. pixel_values are ImageNet-normalized, so |image difference| is
+    roughly 4x what it would be in [0, 1] -- gamma=1 here is about gamma=4
+    on [0, 1] images."""
+    size = heatmap.shape[-2:]
+    image = F.adaptive_avg_pool2d(pixel_values, size)  # (batch, 3, h, w)
+    road = (F.adaptive_avg_pool2d(segmentation.unsqueeze(1), size).squeeze(1) > 0).float()  # (batch, h, w)
+    heatmap = heatmap / score_max  # [0, 1], so the term doesn't scale with score_max
+
+    dx_h = (heatmap[:, :, 1:] - heatmap[:, :, :-1]).abs()
+    dx_i = (image[:, :, :, 1:] - image[:, :, :, :-1]).abs().mean(dim=1)
+    dx_road = road[:, :, 1:] * road[:, :, :-1]
+    dy_h = (heatmap[:, 1:] - heatmap[:, :-1]).abs()
+    dy_i = (image[:, :, 1:] - image[:, :, :-1]).abs().mean(dim=1)
+    dy_road = road[:, 1:] * road[:, :-1]
+
+    total = (dx_h * torch.exp(-gamma * dx_i) * dx_road).sum() + (dy_h * torch.exp(-gamma * dy_i) * dy_road).sum()
+    return total / (dx_road.sum() + dy_road.sum()).clamp(min=1)
+
+
 def save_checkpoint(model, image_processor, path):
     """Save model weights (state_dict) and the image processor to `path`,
     mirroring model.py's save_checkpoint for SnowCoverageRegressor."""
@@ -308,6 +345,8 @@ def save_checkpoint(model, image_processor, path):
         "mask_non_road_tokens": model.mask_non_road_tokens,
         "spread_alpha": model.spread_alpha,
         "spread_weight": model.spread_weight,
+        "smooth_gamma": model.smooth_gamma,
+        "smooth_weight": model.smooth_weight,
         "use_swin_transformer": model.use_swin_transformer,
         "use_swin_hierarchical": model.use_swin_hierarchical,
         "pretrained_vit": model.pretrained_vit,
@@ -342,12 +381,12 @@ def load_checkpoint(path, device):
         mask_non_road_tokens=checkpoint.get("mask_non_road_tokens", False),
         spread_alpha=checkpoint.get("spread_alpha", 0.5),
         spread_weight=checkpoint.get("spread_weight", 0.0),
+        smooth_gamma=checkpoint.get("smooth_gamma", 1.0),
+        smooth_weight=checkpoint.get("smooth_weight", 0.0),
         use_swin_transformer=checkpoint.get("use_swin_transformer", False),
         use_swin_hierarchical=checkpoint.get("use_swin_hierarchical", False),
         pretrained_vit=checkpoint.get("pretrained_vit", False),
         pretrained_swin=checkpoint.get("pretrained_swin", False),
-        use_global_encoder_token=checkpoint.get("use_global_encoder_token", False),
-        global_encoder_checkpoint=checkpoint.get("global_encoder_checkpoint"),
         use_global_encoder_token=checkpoint.get("use_global_encoder_token", False),
         global_encoder_checkpoint=checkpoint.get("global_encoder_checkpoint"),
         use_encoder_decoder=checkpoint.get("use_encoder_decoder", False),

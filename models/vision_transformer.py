@@ -174,10 +174,6 @@ class VisionTransformer(nn.Module):
             return layer_outputs
 
         tokens = self.transformer(tokens, src_key_padding_mask=key_padding_mask)[:, n_prefix:]  # (batch, N, d_model)
-                layer_outputs.append(tokens[:, n_prefix:])
-            return layer_outputs
-
-        tokens = self.transformer(tokens, src_key_padding_mask=key_padding_mask)[:, n_prefix:]  # (batch, N, d_model)
         logits = self.head(self.norm(tokens))  # (batch, N, 1)
         return logits.transpose(1, 2).reshape(batch, 1, gh, gw)
 
