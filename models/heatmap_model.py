@@ -72,15 +72,18 @@ class HeatmapRegressor(nn.Module):
                  score_max=10.0, 
                  mask_non_road_tokens=False,
                  spread_alpha=0.5,
-                 spread_weight=0.1, # 0.1
+                 spread_weight=0.0, #0.1
                  smooth_gamma=1.0, # 5.0
-                 smooth_weight=0.2, # 0.2
+                 smooth_weight=0.0, # 0.2, # 0.2
+                 teacher_weight=1.0,
+                 teacher_loss="centered_mse",
+                 teacher_loss_on_grid=False,
                  use_encoder_decoder=False,
                  use_unet_decoder=False,
                  use_vit_skip_connections=False,
                  use_swin_transformer=False,
                  use_swin_hierarchical=False,
-                 use_global_encoder_token=False,
+                 use_global_encoder_token=True,
                  global_encoder_checkpoint="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20261026_182201_vit_backbone/best",
                  train_global_encoder=False,
                  pretrained=True,
@@ -108,6 +111,18 @@ class HeatmapRegressor(nn.Module):
         # edge-aware smoothness term added to the loss (see _smoothness_loss); 0 disables it
         self.smooth_gamma = smooth_gamma
         self.smooth_weight = smooth_weight
+        # teacher pattern correlation term added to the loss (see _pattern_loss); 0 disables it
+        self.teacher_weight = teacher_weight
+        # "correlation" (_pattern_loss: the teacher's pattern only), or
+        # "centered_mse" / "centered_l1" (_centered_loss: its pattern and
+        # contrast; l1 blurs less when edge positions are uncertain)
+        if teacher_loss not in ("correlation", "centered_mse", "centered_l1"):
+            raise ValueError(f"teacher_loss must be 'correlation', 'centered_mse' or 'centered_l1', got {teacher_loss!r}")
+        self.teacher_loss = teacher_loss
+        # compare with the teacher at the logit grid's resolution (see
+        # _pool_to_grid) instead of full resolution, so small misalignments
+        # within a grid cell cost nothing
+        self.teacher_loss_on_grid = teacher_loss_on_grid
         self.use_global_encoder_token = use_global_encoder_token
         self.global_encoder_checkpoint = global_encoder_checkpoint
         # VisionTransformer's shape-determining hyperparameters, kept as
@@ -182,6 +197,7 @@ class HeatmapRegressor(nn.Module):
     def forward(self, pixel_values, segmentation,
                 labels=None,
                 mask_image=False,
+                teacher_heatmap=None,
                 **kwargs):
         """pixel_values: (batch, 3, H, W). segmentation: (batch, H, W), road
         mask with values in [0, 1]. labels: (batch,) global snow-coverage
@@ -195,6 +211,11 @@ class HeatmapRegressor(nn.Module):
             pixel_values are set to 0 (a null value) before anything else --
             independent of use_segmentation_channel, which only controls
             whether the mask is also concatenated as an extra input channel.
+
+        teacher_heatmap: optional (batch, H, W) heatmap from a teacher
+            HeatmapRegressor (precomputed, see utils/teacher_heatmaps.py);
+            with teacher_weight > 0, adds the teacher term chosen by
+            teacher_loss (see _pattern_loss / _centered_loss).
 
         patch_token_transformer: if True, use VisionTransformer (a coarse
             grid_size x grid_size patch-token transformer) instead of the CNN
@@ -269,6 +290,16 @@ class HeatmapRegressor(nn.Module):
                 grid_heatmap = torch.sigmoid(grid_logits).squeeze(1) * self.score_max
                 smooth_loss = _smoothness_loss(grid_heatmap, pixel_values, segmentation, self.score_max, self.smooth_gamma)
                 loss = loss + self.smooth_weight * smooth_loss
+            if self.teacher_weight > 0 and teacher_heatmap is not None:
+                student, teacher, road = heatmap, teacher_heatmap, segmentation
+                if self.teacher_loss_on_grid:
+                    student, teacher, road = _pool_to_grid(heatmap, teacher_heatmap, segmentation, grid_logits.shape[-2:])
+                if self.teacher_loss == "correlation":
+                    teacher_loss = _pattern_loss(student, teacher, road, labels, self.score_max)
+                else:
+                    teacher_loss = _centered_loss(student, teacher, road, labels, self.score_max,
+                                                  squared=self.teacher_loss == "centered_mse")
+                loss = loss + self.teacher_weight * teacher_loss
         return loss, preds, heatmap
 
 
@@ -332,6 +363,82 @@ def _smoothness_loss(heatmap, pixel_values, segmentation, score_max, gamma):
     return total / (dx_road.sum() + dy_road.sum()).clamp(min=1)
 
 
+def _pattern_loss(heatmap, teacher_heatmap, segmentation, labels, score_max):
+    """1 - Pearson correlation between the heatmap and the teacher's heatmap
+    over the road, averaged over the batch. Correlation ignores mean and
+    scale, so it only transfers the teacher's spatial pattern (where the snow
+    is); the overall level still comes from the MSE term, and the amount of
+    contrast from _spread_loss.
+
+    Skipped (not counted in the mean) for samples labeled 0 or score_max,
+    whose correct heatmap is flat, for samples with fewer than 2 road pixels,
+    and for samples whose teacher heatmap is flat over the road (correlation
+    undefined). Returns 0 (with a grad_fn) if no sample qualifies."""
+    s, t, n_road = _road_centered(heatmap, teacher_heatmap, segmentation)
+    s_norm = s.pow(2).sum(dim=(1, 2)).clamp(min=1e-12).sqrt()
+    t_norm = t.pow(2).sum(dim=(1, 2)).sqrt()
+    corr = (s * t).sum(dim=(1, 2)) / (s_norm * t_norm.clamp(min=1e-6))  # (batch,)
+
+    valid = (labels > 0) & (labels < score_max) & (n_road >= 2) & (t_norm > 1e-6)
+    if not valid.any():
+        return heatmap.sum() * 0
+    return (1 - corr[valid]).mean()
+
+
+def _centered_loss(heatmap, teacher_heatmap, segmentation, labels, score_max, squared=True):
+    """Squared (squared=True, "centered_mse") or absolute ("centered_l1")
+    error over the road between the heatmap's and the teacher's deviations
+    from their own road means, averaged over the batch. Each map's mean is
+    subtracted, so the overall level stays free (it comes from the MSE term,
+    not the teacher), but unlike _pattern_loss the size of the deviations
+    counts: a faint copy of the teacher's pattern is penalized, so its
+    contrast is transferred too.
+
+    Squared error blurs edges whose exact position the student is unsure
+    of: a sharp edge a few pixels off is wrong by the full step on those
+    pixels, so a soft ramp costs less (the "double penalty"). Absolute error
+    charges the step once rather than squared, so committing to a sharp edge
+    is much cheaper. In heatmap units (squared for "centered_mse", like the
+    main MSE).
+
+    Skipped for samples labeled 0 or score_max (whose correct heatmap is
+    flat) and samples with fewer than 2 road pixels. Returns 0 (with a
+    grad_fn) if no sample qualifies."""
+    s, t, n_road = _road_centered(heatmap, teacher_heatmap, segmentation)
+    error = (s - t).pow(2) if squared else (s - t).abs()
+    error = error.sum(dim=(1, 2)) / n_road.clamp(min=1)  # (batch,)
+
+    valid = (labels > 0) & (labels < score_max) & (n_road >= 2)
+    if not valid.any():
+        return heatmap.sum() * 0
+    return error[valid].mean()
+
+
+def _pool_to_grid(heatmap, teacher_heatmap, segmentation, size):
+    """Both (batch, H, W) heatmaps averaged over the road within each cell of
+    a `size` grid (off-road pixels don't leak in), plus the (batch, h, w)
+    fraction of each cell on the road -- cells with any road count as road
+    for the teacher losses."""
+    road = F.adaptive_avg_pool2d(segmentation.unsqueeze(1), size)  # (batch, 1, h, w)
+    pooled = [
+        (F.adaptive_avg_pool2d((x * segmentation).unsqueeze(1), size) / road.clamp(min=1e-6)).squeeze(1)
+        for x in (heatmap, teacher_heatmap)
+    ]
+    return pooled[0], pooled[1], road.squeeze(1)
+
+
+def _road_centered(heatmap, teacher_heatmap, segmentation):
+    """Both heatmaps minus their own mean over the road, zeroed off the
+    road, plus the road pixel count per sample (batch,)."""
+    road = (segmentation > 0).float()
+    n_road = road.sum(dim=(1, 2))
+    centered = []
+    for x in (heatmap, teacher_heatmap):
+        mean = (x * road).sum(dim=(1, 2), keepdim=True) / n_road.clamp(min=1)[:, None, None]
+        centered.append((x - mean) * road)
+    return centered[0], centered[1], n_road
+
+
 def save_checkpoint(model, image_processor, path):
     """Save model weights (state_dict) and the image processor to `path`,
     mirroring model.py's save_checkpoint for SnowCoverageRegressor."""
@@ -347,6 +454,9 @@ def save_checkpoint(model, image_processor, path):
         "spread_weight": model.spread_weight,
         "smooth_gamma": model.smooth_gamma,
         "smooth_weight": model.smooth_weight,
+        "teacher_weight": model.teacher_weight,
+        "teacher_loss": model.teacher_loss,
+        "teacher_loss_on_grid": model.teacher_loss_on_grid,
         "use_swin_transformer": model.use_swin_transformer,
         "use_swin_hierarchical": model.use_swin_hierarchical,
         "pretrained_vit": model.pretrained_vit,
@@ -383,6 +493,9 @@ def load_checkpoint(path, device):
         spread_weight=checkpoint.get("spread_weight", 0.0),
         smooth_gamma=checkpoint.get("smooth_gamma", 1.0),
         smooth_weight=checkpoint.get("smooth_weight", 0.0),
+        teacher_weight=checkpoint.get("teacher_weight", 0.0),
+        teacher_loss=checkpoint.get("teacher_loss", "correlation"),
+        teacher_loss_on_grid=checkpoint.get("teacher_loss_on_grid", False),
         use_swin_transformer=checkpoint.get("use_swin_transformer", False),
         use_swin_hierarchical=checkpoint.get("use_swin_hierarchical", False),
         pretrained_vit=checkpoint.get("pretrained_vit", False),
