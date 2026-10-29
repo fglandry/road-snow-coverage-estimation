@@ -28,7 +28,7 @@ from models.model import load_checkpoint, save_checkpoint
 from utils.attention_viz import visualize_temporal_attention
 from utils.heatmap_viz import visualize_heatmaps
 from utils.patch_predictions_viz import visualize_patch_predictions
-from utils.teacher_heatmaps import precompute_teacher_heatmaps
+from utils.teacher_heatmaps import precompute_teacher_heatmaps, teacher_heatmap_path
 
 DATASET_DIR = Path(__file__).resolve().parent / "dataset" / "stratified"
 RAW_DATASET_DIR = Path(__file__).resolve().parent / "dataset" / "dataset"
@@ -60,7 +60,7 @@ def run_epoch(model, loader, device, optimizer=None, debug=False):
     total_loss, total_abs_err, n = 0.0, 0.0, 0
 
     with torch.set_grad_enabled(train):
-        for pixel_values, segmentation, segmentation_history, history_pixel_values, timestamps, labels in tqdm(loader, leave=False):
+        for pixel_values, segmentation, segmentation_history, history_pixel_values, timestamps, labels, *teacher_heatmap in tqdm(loader, leave=False):
             pixel_values = pixel_values.to(device)
             segmentation = segmentation.to(device)
             if segmentation_history is not None:
@@ -68,6 +68,8 @@ def run_epoch(model, loader, device, optimizer=None, debug=False):
             history_pixel_values = history_pixel_values.to(device)
             timestamps = timestamps.to(device)
             labels = labels.to(device)
+            # only passed when the dataset has teacher heatmaps (HeatmapRegressor only)
+            extra = {"teacher_heatmap": teacher_heatmap[0].to(device)} if teacher_heatmap else {}
             loss, preds, *_ = model(
                 pixel_values=pixel_values,
                 history_pixel_values=history_pixel_values,
@@ -76,6 +78,7 @@ def run_epoch(model, loader, device, optimizer=None, debug=False):
                 segmentation_history=segmentation_history,
                 labels=labels,
                 debug=debug,
+                **extra,
             )
 
             if train:
@@ -114,11 +117,13 @@ def train(args, device, model, image_processor):
         mask_pixel_values_with_segmentation=args.mask_pixel_values_with_segmentation,
         track_loaded_filenames=args.save_loaded_filenames,
         augment=args.augment,
+        teacher_heatmap_dir=teacher_heatmap_path(args.teacher, "train", "x").parent if args.teacher else None,
     )
     val_set = RoadSnowDataset(
         dataset_dir / "val", image_processor, args.history_dir, args.history_len,
         mask_pixel_values_with_segmentation=args.mask_pixel_values_with_segmentation,
         track_loaded_filenames=args.save_loaded_filenames,
+        teacher_heatmap_dir=teacher_heatmap_path(args.teacher, "val", "x").parent if args.teacher else None,
     )
     train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers, collate_fn=collate_batch)
     val_loader = DataLoader(val_set, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, collate_fn=collate_batch)
@@ -178,18 +183,18 @@ def main():
     parser.add_argument("--history-len", type=int, default=7, help="Number of past frames to feed the model alongside the current one")
     parser.add_argument("--output-dir", default="checkpoints", help="Where to save checkpoints (best, and per-epoch if --save-every-epoch)")
     parser.add_argument("--save-every-epoch", action="store_true", help="In addition to the best checkpoint, save one at the end of every epoch to <run_dir>/epoch_<N>")
-    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--debug", action="store_true", help="Save a plot of the 10 history frames + current frame for every training sample fetched, to debug_samples/")
-    parser.add_argument("--augment", action="store_true", help="Apply random data augmentation (horizontal flip, color jitter, small rotation) to pixel_values and history_pixel_values on the train split only; never applied to segmentation or segmentation_history")
+    parser.add_argument("--augment", action="store_true", help="Apply random data augmentation on the train split only: color jitter (per frame, RGB only), plus a horizontal flip and small rotation drawn once per sample and applied identically to pixel_values, history_pixel_values, segmentation, segmentation_history and the teacher heatmap")
     parser.add_argument("--save-loaded-filenames", action="store_true", help="Accumulate every image filename loaded (as a current or historical frame) for the train/val splits each epoch and for the test split after evaluation, writing each to <run_dir>/loaded_filenames_<split>.txt")
     parser.add_argument("--mask-pixel-values-with-segmentation", action="store_true", help="Zero out the parts of pixel_values and history_pixel_values that fall outside the segmentation mask before encoding")
     parser.add_argument("--encoder-only", type=str_to_bool, default=False, help="true/false: use the single-frame SnowCoverageEmbeddingRegressor instead of the temporal SnowCoverageRegressor")
     parser.add_argument("--use-heatmap-regressor", action="store_true", help="Use HeatmapRegressor (heatmap_model.py) instead, a model that predicts a dense per-pixel snow-level map, supervised by averaging it over the segmented (road) area only. Takes priority over --encoder-only. Its options are HeatmapRegressor's constructor parameters")
     parser.add_argument("--test-only-path", default=None)
-    parser.add_argument("--teacher", default=None, help="Path to a teacher HeatmapRegressor checkpoint dir (e.g. checkpoints/DV_20261027_201109_teacher/best). When set, its heatmaps for every train/val/test image are precomputed to <teacher>/teacher_heatmaps/<split>/ (already-saved ones are skipped)")
+    parser.add_argument("--teacher", default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20261027_201109_teacher/best", help="Path to a teacher HeatmapRegressor checkpoint dir (e.g. checkpoints/DV_20261027_201109_teacher/best). When set, its heatmaps for every train/val/test image are precomputed to <teacher>/teacher_heatmaps/<split>/ (already-saved ones are skipped)")
     args = parser.parse_args()
 
     if args.encoder_only:
@@ -207,6 +212,8 @@ def main():
 
     model, image_processor = build_model(args, args.history_len)
     model.to(device)
+    if args.teacher and getattr(model, "teacher_weight", 0) == 0:
+        print("warning: --teacher is set but the model's teacher_weight is 0, so the teacher heatmaps are loaded but unused")
 
     if args.test_only_path:
         if args.use_heatmap_regressor:

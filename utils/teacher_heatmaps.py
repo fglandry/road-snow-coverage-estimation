@@ -59,6 +59,6 @@ def precompute_teacher_heatmaps(teacher_path, dataset_dir, device, splits=("trai
         for pixel_values, segmentation, *_ in tqdm(loader, desc=f"teacher heatmaps ({split})", leave=False):
             _, _, heatmap = teacher(pixel_values=pixel_values.to(device), segmentation=segmentation.to(device))
             for path, sample_heatmap in zip(dataset.paths[start:start + len(heatmap)], heatmap):
-                torch.save(sample_heatmap.half().cpu(), teacher_heatmap_path(teacher_path, split, path))
+                torch.save(sample_heatmap.half().cpu().clone(), teacher_heatmap_path(teacher_path, split, path))
             start += len(heatmap)
         print(f"  {split}: saved {start} teacher heatmaps to {out_dir}")

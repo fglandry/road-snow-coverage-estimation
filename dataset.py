@@ -13,6 +13,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 from PIL import Image, ImageFile
 from torchvision import transforms
+import torchvision.transforms.functional as TF
 from tqdm import tqdm
 from transformers import AutoImageProcessor
 
@@ -39,8 +40,12 @@ class RoadSnowDataset(Dataset):
         mask_pixel_values_with_segmentation=False,
         track_loaded_filenames=False,
         augment=False,
+        teacher_heatmap_dir=None,
     ):
         self.image_processor = image_processor
+        # <teacher>/teacher_heatmaps/<split> (see utils/teacher_heatmaps.py): when
+        # set, each sample also returns the teacher's precomputed (H, W) heatmap
+        self.teacher_heatmap_dir = Path(teacher_heatmap_dir) if teacher_heatmap_dir is not None else None
         self.history_dir = Path(history_dir)
         self.history_len = history_len
         self.segmented_dir = Path(segmented_dir)
@@ -61,23 +66,18 @@ class RoadSnowDataset(Dataset):
         ]) if augment else None
         """
 
-        self.transform = transforms.Compose([
-            transforms.RandomApply([
-                transforms.Compose([
-                    transforms.RandomHorizontalFlip(p=0.5),
-                    transforms.RandomApply([
-                        transforms.ColorJitter(
-                            brightness=0.2,
-                            contrast=0.2,
-                            saturation=0.1
-                        )
-                    ], p=0.5),
-                    transforms.RandomApply([
-                        transforms.RandomRotation(5)
-                    ], p=0.5),
-                ])
-            ], p=1.0),
-        ]) if augment else None
+        # photometric only (per frame): the geometric part (flip, rotation) is
+        # drawn once per sample in __getitem__ and applied identically to the
+        # image, its segmentation mask, the history frames and the teacher
+        # heatmap, so they stay aligned (see _geometric_augment)
+        self.transform = transforms.RandomApply([
+            transforms.ColorJitter(
+                brightness=0.2,
+                contrast=0.2,
+                saturation=0.1
+            )
+        ], p=0.5) if augment else None
+        self.augment = augment
         if augment:
             print("Using data augmentation")
 
@@ -141,6 +141,20 @@ class RoadSnowDataset(Dataset):
             return torch.zeros(size, dtype=torch.float32)
         mask = Image.open(seg_path).convert("L").resize((size[1], size[0]), Image.NEAREST)
         return torch.from_numpy(np.array(mask)).float() / 255.0
+
+    @staticmethod
+    def _geometric_augment(x, flip, angle, interpolation):
+        """Horizontal flip (if `flip`) then rotation by `angle` degrees of a
+        (C, H, W) or (H, W) tensor; areas rotated in from outside are filled
+        with 0 (off-road for masks)."""
+        squeeze = x.dim() == 2
+        if squeeze:
+            x = x.unsqueeze(0)
+        if flip:
+            x = TF.hflip(x)
+        if angle != 0:
+            x = TF.rotate(x, angle, interpolation=interpolation, fill=0.0)
+        return x.squeeze(0) if squeeze else x
 
     def _apply_segmentation_mask(self, pixel_values, segmentation):
         """Zeroes out the parts of `pixel_values` (C, H, W) outside the (H, W)
@@ -239,6 +253,28 @@ class RoadSnowDataset(Dataset):
         history_frames = [frame for _, _, frame, _ in history]
         history_segmentations = [seg for _, _, _, seg in history]
 
+        teacher_heatmap = None
+        if self.teacher_heatmap_dir is not None:
+            teacher_heatmap = torch.load(self.teacher_heatmap_dir / f"{path.stem}.pt", weights_only=True).float()
+
+        if self.augment:
+            # same draw as the old per-image transform: flip with p=0.5, a
+            # rotation in [-5, 5] degrees with p=0.5 -- but shared by every
+            # spatial tensor of the sample
+            flip = torch.rand(1).item() < 0.5
+            angle = torch.empty(1).uniform_(-5, 5).item() if torch.rand(1).item() < 0.5 else 0.0
+            if flip or angle != 0:
+                bilinear, nearest = TF.InterpolationMode.BILINEAR, TF.InterpolationMode.NEAREST
+                pixel_values = self._geometric_augment(pixel_values, flip, angle, bilinear)
+                segmentation = self._geometric_augment(segmentation, flip, angle, nearest)
+                history_frames = [self._geometric_augment(frame, flip, angle, bilinear) for frame in history_frames]
+                history_segmentations = [
+                    None if seg is None else self._geometric_augment(seg, flip, angle, nearest)
+                    for seg in history_segmentations
+                ]
+                if teacher_heatmap is not None:
+                    teacher_heatmap = self._geometric_augment(teacher_heatmap, flip, angle, bilinear)
+
         if self.mask_pixel_values_with_segmentation:
             pixel_values = self._apply_segmentation_mask(pixel_values, segmentation)
             history_frames = [
@@ -258,7 +294,7 @@ class RoadSnowDataset(Dataset):
         segmentation_history = torch.stack(history_segmentations) if needs_segmentation_history else None
         timestamps = torch.tensor(history_timestamps + [timestamp], dtype=torch.float64)
 
-        return (
+        sample = (
             pixel_values,
             segmentation,
             segmentation_history,
@@ -266,14 +302,18 @@ class RoadSnowDataset(Dataset):
             timestamps,
             torch.tensor(label, dtype=torch.float32),
         )
+        if teacher_heatmap is not None:
+            sample += (teacher_heatmap,)
+        return sample
 
 
 def collate_batch(batch):
     """Like torch's default DataLoader collate, but tolerates `segmentation_history`
     being None for every sample in the batch (see RoadSnowDataset.__getitem__ with
     track_loaded_filenames on) -- torch's default_collate can't stack a batch of
-    Nones, so that field is instead passed through as a single None."""
-    pixel_values, segmentation, segmentation_history, history_pixel_values, timestamps, labels = zip(*batch)
+    Nones, so that field is instead passed through as a single None. A 7th
+    field (the teacher heatmap, with teacher_heatmap_dir set) is stacked too."""
+    pixel_values, segmentation, segmentation_history, history_pixel_values, timestamps, labels, *teacher_heatmap = zip(*batch)
     return (
         torch.stack(pixel_values),
         torch.stack(segmentation),
@@ -281,7 +321,7 @@ def collate_batch(batch):
         torch.stack(history_pixel_values),
         torch.stack(timestamps),
         torch.stack(labels),
-    )
+    ) + tuple(torch.stack(field) for field in teacher_heatmap)
 
 
 def parse_camera_and_timestamp(filename):
