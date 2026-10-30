@@ -21,19 +21,33 @@ from tqdm import tqdm
 from transformers import AutoImageProcessor
 
 from dataset import RoadSnowDataset, collate_batch
-from models.heatmap_model import HeatmapRegressor
+from models.heatmap_model import HeatmapRegressor, load_global_encoder_model
 from models.heatmap_model import load_checkpoint as load_heatmap_checkpoint, save_checkpoint as save_heatmap_checkpoint
 from models.model import SnowCoverageRegressor, SnowCoverageEmbeddingRegressor
 from models.model import load_checkpoint, save_checkpoint
 from utils.attention_viz import visualize_temporal_attention
 from utils.heatmap_viz import visualize_heatmaps
 from utils.patch_predictions_viz import visualize_patch_predictions
+from utils.global_tokens import global_token_dir, precompute_global_tokens
 from utils.teacher_heatmaps import precompute_teacher_heatmaps, teacher_heatmap_path
 
 DATASET_DIR = Path(__file__).resolve().parent / "dataset" / "stratified"
 RAW_DATASET_DIR = Path(__file__).resolve().parent / "dataset" / "dataset"
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
+
+
+# HeatmapRegressor options for --train-teacher: the config of the teacher
+# that worked (checkpoints/DV_20261027_201109_teacher) -- spread and smoothness
+# keep its heatmap spatially rich, with no global token (it would flatten the
+# map) and no teacher term of its own
+TEACHER_CONFIG = dict(
+    spread_weight=0.1, # 0.1
+    smooth_weight=0.2, # 0.2
+    smooth_gamma=1.0,
+    use_global_encoder_token=False,
+    teacher_weight=0.0,
+)
 
 
 def build_model(args, history_len):
@@ -45,8 +59,11 @@ def build_model(args, history_len):
     (HeatmapRegressor, SnowCoverageEmbeddingRegressor, SnowCoverageRegressor).
     """
     image_processor = AutoImageProcessor.from_pretrained(args.model)
-    if args.use_heatmap_regressor:
-        model = HeatmapRegressor()
+    if args.train_teacher:
+        model = HeatmapRegressor(**TEACHER_CONFIG)
+    elif args.use_heatmap_regressor:
+        # precomputed global tokens: no need to keep the global encoder in memory
+        model = HeatmapRegressor(load_global_encoder=not args.cache_global_tokens)
     elif args.encoder_only:
         model = SnowCoverageEmbeddingRegressor(args.model)
     else:
@@ -60,7 +77,7 @@ def run_epoch(model, loader, device, optimizer=None, debug=False):
     total_loss, total_abs_err, n = 0.0, 0.0, 0
 
     with torch.set_grad_enabled(train):
-        for pixel_values, segmentation, segmentation_history, history_pixel_values, timestamps, labels, *teacher_heatmap in tqdm(loader, leave=False):
+        for pixel_values, segmentation, segmentation_history, history_pixel_values, timestamps, labels, *extras in tqdm(loader, leave=False):
             pixel_values = pixel_values.to(device)
             segmentation = segmentation.to(device)
             if segmentation_history is not None:
@@ -68,8 +85,8 @@ def run_epoch(model, loader, device, optimizer=None, debug=False):
             history_pixel_values = history_pixel_values.to(device)
             timestamps = timestamps.to(device)
             labels = labels.to(device)
-            # only passed when the dataset has teacher heatmaps (HeatmapRegressor only)
-            extra = {"teacher_heatmap": teacher_heatmap[0].to(device)} if teacher_heatmap else {}
+            # teacher heatmaps / global tokens, only when the dataset has them (HeatmapRegressor only)
+            extra = {name: value.to(device) for name, value in extras[0].items()} if extras else {}
             loss, preds, *_ = model(
                 pixel_values=pixel_values,
                 history_pixel_values=history_pixel_values,
@@ -99,6 +116,13 @@ def run_epoch(model, loader, device, optimizer=None, debug=False):
 
     return total_loss / n, total_abs_err / n
 
+def cached_global_token_dir(args, model, split):
+    """The split's precomputed global token folder with --cache-global-tokens, else None."""
+    if not (args.cache_global_tokens and getattr(model, "use_global_encoder_token", False)):
+        return None
+    return global_token_dir(model.global_encoder_checkpoint, split, args.mask_pixel_values_with_segmentation)
+
+
 def train(args, device, model, image_processor):
     # HeatmapRegressor has its own save/load_checkpoint (heatmap_model.py) since
     # it isn't part of the SnowCoverageRegressor/SnowCoverageEmbeddingRegressor
@@ -118,12 +142,14 @@ def train(args, device, model, image_processor):
         track_loaded_filenames=args.save_loaded_filenames,
         augment=args.augment,
         teacher_heatmap_dir=teacher_heatmap_path(args.teacher, "train", "x").parent if args.teacher else None,
+        global_token_dir=cached_global_token_dir(args, model, "train"),
     )
     val_set = RoadSnowDataset(
         dataset_dir / "val", image_processor, args.history_dir, args.history_len,
         mask_pixel_values_with_segmentation=args.mask_pixel_values_with_segmentation,
         track_loaded_filenames=args.save_loaded_filenames,
         teacher_heatmap_dir=teacher_heatmap_path(args.teacher, "val", "x").parent if args.teacher else None,
+        global_token_dir=cached_global_token_dir(args, model, "val"),
     )
     train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers, collate_fn=collate_batch)
     val_loader = DataLoader(val_set, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, collate_fn=collate_batch)
@@ -183,8 +209,8 @@ def main():
     parser.add_argument("--history-len", type=int, default=7, help="Number of past frames to feed the model alongside the current one")
     parser.add_argument("--output-dir", default="checkpoints", help="Where to save checkpoints (best, and per-epoch if --save-every-epoch)")
     parser.add_argument("--save-every-epoch", action="store_true", help="In addition to the best checkpoint, save one at the end of every epoch to <run_dir>/epoch_<N>")
-    parser.add_argument("--epochs", type=int, default=100)
-    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--debug", action="store_true", help="Save a plot of the 10 history frames + current frame for every training sample fetched, to debug_samples/")
@@ -195,7 +221,17 @@ def main():
     parser.add_argument("--use-heatmap-regressor", action="store_true", help="Use HeatmapRegressor (heatmap_model.py) instead, a model that predicts a dense per-pixel snow-level map, supervised by averaging it over the segmented (road) area only. Takes priority over --encoder-only. Its options are HeatmapRegressor's constructor parameters")
     parser.add_argument("--test-only-path", default=None)
     parser.add_argument("--teacher", default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20261027_201109_teacher/best", help="Path to a teacher HeatmapRegressor checkpoint dir (e.g. checkpoints/DV_20261027_201109_teacher/best). When set, its heatmaps for every train/val/test image are precomputed to <teacher>/teacher_heatmaps/<split>/ (already-saved ones are skipped)")
+    #parser.add_argument("--teacher", default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/20261030_115204/best", help="Path to a teacher HeatmapRegressor checkpoint dir (e.g. checkpoints/DV_20261027_201109_teacher/best). When set, its heatmaps for every train/val/test image are precomputed to <teacher>/teacher_heatmaps/<split>/ (already-saved ones are skipped)")
+    parser.add_argument("--cache-global-tokens", type=str_to_bool, default=None, help="true/false (default: true, false with --train-teacher): with HeatmapRegressor's use_global_encoder_token, precompute the frozen global encoder's token for every train/val/test image to <global_encoder_checkpoint>/global_tokens[_masked]/<split>/ (already-saved ones are skipped) and load them instead of running the encoder every step. Cached tokens come from the unaugmented image")
+    parser.add_argument("--train-teacher", action="store_true", help="Train a teacher HeatmapRegressor (for --teacher in later runs) with TEACHER_CONFIG's options instead of HeatmapRegressor's defaults. Implies --use-heatmap-regressor and ignores --teacher")
     args = parser.parse_args()
+
+    if args.train_teacher:
+        args.use_heatmap_regressor = True
+        args.teacher = None
+    cache_global_tokens_explicit = args.cache_global_tokens is not None
+    if not cache_global_tokens_explicit:
+        args.cache_global_tokens = not args.train_teacher
 
     if args.encoder_only:
         args.batch_size = 16
@@ -214,6 +250,23 @@ def main():
     model.to(device)
     if args.teacher and getattr(model, "teacher_weight", 0) == 0:
         print("warning: --teacher is set but the model's teacher_weight is 0, so the teacher heatmaps are loaded but unused")
+    if args.cache_global_tokens:
+        if not getattr(model, "use_global_encoder_token", False):
+            if cache_global_tokens_explicit:
+                print("warning: --cache-global-tokens is set but the model doesn't use a global encoder token; ignoring it")
+        else:
+            if args.augment:
+                print("warning: --cache-global-tokens with --augment: the cached global tokens come from the unaugmented images")
+            # loaded only for the precompute (the model itself doesn't keep it)
+            global_encoder = load_global_encoder_model(model.global_encoder_checkpoint, device)
+            precompute_global_tokens(
+                global_encoder, image_processor, model.global_encoder_checkpoint, args.dataset_dir, device,
+                batch_size=args.batch_size, num_workers=args.num_workers,
+                mask_pixel_values_with_segmentation=args.mask_pixel_values_with_segmentation,
+            )
+            del global_encoder
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
 
     if args.test_only_path:
         if args.use_heatmap_regressor:
@@ -229,6 +282,7 @@ def main():
         dataset_dir / "test", image_processor, args.history_dir, args.history_len,
         mask_pixel_values_with_segmentation=args.mask_pixel_values_with_segmentation,
         track_loaded_filenames=args.save_loaded_filenames,
+        global_token_dir=cached_global_token_dir(args, best_model, "test"),
     )
     test_loader = DataLoader(test_set, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, collate_fn=collate_batch)
     test_loss, test_mae = run_epoch(best_model, test_loader, device, debug=args.debug)

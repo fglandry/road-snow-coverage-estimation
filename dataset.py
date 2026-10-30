@@ -41,11 +41,15 @@ class RoadSnowDataset(Dataset):
         track_loaded_filenames=False,
         augment=False,
         teacher_heatmap_dir=None,
+        global_token_dir=None,
     ):
         self.image_processor = image_processor
         # <teacher>/teacher_heatmaps/<split> (see utils/teacher_heatmaps.py): when
         # set, each sample also returns the teacher's precomputed (H, W) heatmap
         self.teacher_heatmap_dir = Path(teacher_heatmap_dir) if teacher_heatmap_dir is not None else None
+        # <global encoder>/global_tokens[_masked]/<split> (see utils/global_tokens.py):
+        # when set, each sample also returns HeatmapRegressor's precomputed global token
+        self.global_token_dir = Path(global_token_dir) if global_token_dir is not None else None
         self.history_dir = Path(history_dir)
         self.history_len = history_len
         self.segmented_dir = Path(segmented_dir)
@@ -256,6 +260,10 @@ class RoadSnowDataset(Dataset):
         teacher_heatmap = None
         if self.teacher_heatmap_dir is not None:
             teacher_heatmap = torch.load(self.teacher_heatmap_dir / f"{path.stem}.pt", weights_only=True).float()
+        # a whole-image embedding: not geometrically augmented below
+        global_token = None
+        if self.global_token_dir is not None:
+            global_token = torch.load(self.global_token_dir / f"{path.stem}.pt", weights_only=True)
 
         if self.augment:
             # same draw as the old per-image transform: flip with p=0.5, a
@@ -302,8 +310,12 @@ class RoadSnowDataset(Dataset):
             timestamps,
             torch.tensor(label, dtype=torch.float32),
         )
-        if teacher_heatmap is not None:
-            sample += (teacher_heatmap,)
+        extras = {
+            name: value for name, value in (("teacher_heatmap", teacher_heatmap), ("global_token", global_token))
+            if value is not None
+        }
+        if extras:
+            sample += (extras,)
         return sample
 
 
@@ -312,8 +324,9 @@ def collate_batch(batch):
     being None for every sample in the batch (see RoadSnowDataset.__getitem__ with
     track_loaded_filenames on) -- torch's default_collate can't stack a batch of
     Nones, so that field is instead passed through as a single None. A 7th
-    field (the teacher heatmap, with teacher_heatmap_dir set) is stacked too."""
-    pixel_values, segmentation, segmentation_history, history_pixel_values, timestamps, labels, *teacher_heatmap = zip(*batch)
+    field (a dict of extras: the teacher heatmap with teacher_heatmap_dir set,
+    the global token with global_token_dir set) is stacked key by key."""
+    pixel_values, segmentation, segmentation_history, history_pixel_values, timestamps, labels, *extras = zip(*batch)
     return (
         torch.stack(pixel_values),
         torch.stack(segmentation),
@@ -321,7 +334,7 @@ def collate_batch(batch):
         torch.stack(history_pixel_values),
         torch.stack(timestamps),
         torch.stack(labels),
-    ) + tuple(torch.stack(field) for field in teacher_heatmap)
+    ) + tuple({name: torch.stack([sample[name] for sample in field]) for name in field[0]} for field in extras)
 
 
 def parse_camera_and_timestamp(filename):
