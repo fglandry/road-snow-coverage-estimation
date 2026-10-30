@@ -36,11 +36,13 @@ def visualize_heatmaps(model, test_set, device, out_dir,
     model.eval()
     n = 0
     with torch.no_grad():
-        for idx, (pixel_values, segmentation, segmentation_history, history_pixel_values, timestamps, labels) in enumerate(loader):
+        for idx, (pixel_values, segmentation, segmentation_history, history_pixel_values, timestamps, labels, *extras) in enumerate(loader):
             pixel_values = pixel_values.to(device)
             segmentation = segmentation.to(device)
+            # optional extras (e.g. cached global_token, see dataset.RoadSnowDataset)
+            extra = {name: value.to(device) for name, value in extras[0].items()} if extras else {}
 
-            _, preds, heatmap = model(pixel_values=pixel_values, segmentation=segmentation)
+            _, preds, heatmap = model(pixel_values=pixel_values, segmentation=segmentation, **extra)
 
             image = _unnormalize(pixel_values[0], image_mean, image_std)
             mask = segmentation[0].cpu().numpy()
