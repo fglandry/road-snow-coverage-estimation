@@ -27,6 +27,28 @@ import torch.nn.functional as F
 from torchvision.models import Swin_T_Weights, swin_t
 
 
+@torch.no_grad()
+def _copy_tv_block(block, tv_block):
+    """Copies a torchvision SwinTransformerBlock into a SwinBlock (they map 1:1)."""
+    block.norm1.load_state_dict(tv_block.norm1.state_dict())
+    block.norm2.load_state_dict(tv_block.norm2.state_dict())
+    block.attn.qkv.load_state_dict(tv_block.attn.qkv.state_dict())
+    block.attn.proj.load_state_dict(tv_block.attn.proj.state_dict())
+    block.attn.relative_position_bias_table.copy_(tv_block.attn.relative_position_bias_table)
+    block.mlp[0].load_state_dict(tv_block.mlp[0].state_dict())
+    block.mlp[3].load_state_dict(tv_block.mlp[3].state_dict())
+
+
+def _tv_patch_embed_weight(conv, in_channels):
+    """torchvision Swin-T's patch embedding weight, (96, in_channels, 4, 4)."""
+    weight = conv.weight  # (96, 3, 4, 4)
+    if in_channels == 4:
+        # segmentation channel: initialized to the mean of the RGB filters,
+        # like cnn_based_models._expand_stem_conv
+        weight = torch.cat([weight, weight.mean(dim=1, keepdim=True)], dim=1)
+    return weight
+
+
 def window_partition(x, window_size):
     """(batch, H, W, C) -> (batch * num_windows, window_size^2, C)."""
     batch, height, width, channels = x.shape
@@ -63,15 +85,19 @@ class WindowAttention(nn.Module):
         index = relative[..., 0] * (2 * window_size - 1) + relative[..., 1]  # (n, n)
         self.register_buffer("relative_position_index", index, persistent=False)
 
-    def forward(self, x, mask=None):
+    def forward(self, x, mask=None, n_prefix=0):
         """x: (batch * num_windows, n, d_model). mask: optional additive
-        float mask broadcastable to (batch * num_windows, n, n)."""
+        float mask broadcastable to (batch * num_windows, n, n). n_prefix:
+        number of leading non-window tokens in x (SwinBlock's CLS token
+        copy), which get no relative position bias."""
         batch_windows, n, d_model = x.shape
         qkv = self.qkv(x).reshape(batch_windows, n, 3, self.num_heads, d_model // self.num_heads)
         q, k, v = qkv.permute(2, 0, 3, 1, 4)  # each (batch * num_windows, heads, n, head_dim)
 
         bias = self.relative_position_bias_table[self.relative_position_index.view(-1)]
-        attn_mask = bias.view(n, n, -1).permute(2, 0, 1).unsqueeze(0)  # (1, heads, n, n)
+        n_window = n - n_prefix
+        attn_mask = bias.view(n_window, n_window, -1).permute(2, 0, 1).unsqueeze(0)  # (1, heads, n_window, n_window)
+        attn_mask = F.pad(attn_mask, (n_prefix, 0, n_prefix, 0))  # (1, heads, n, n)
         if mask is not None:
             attn_mask = attn_mask + mask.unsqueeze(1)
 
@@ -125,9 +151,15 @@ class SwinBlock(nn.Module):
         else:
             self.shift_mask = None
 
-    def forward(self, x, key_padding_mask=None):
+    def forward(self, x, key_padding_mask=None, cls_token=None):
         """x: (batch, N, d_model). key_padding_mask: optional (batch, N) bool,
-        True for tokens that no other token may attend to."""
+        True for tokens that no other token may attend to.
+
+        cls_token: optional (batch, d_model) global token. A copy of it joins
+        every window's attention (never masked, no relative position bias),
+        so every token can attend to it; its own update is the mean of its
+        copies' outputs over all windows, followed by the same MLP as the
+        other tokens. Returns (x, cls_token) when given, else x."""
         batch, n_tokens, d_model = x.shape
         grid, window, shift = self.grid_size, self.window_size, self.shift_size
 
@@ -136,6 +168,13 @@ class SwinBlock(nn.Module):
         if shift:
             x = torch.roll(x, shifts=(-shift, -shift), dims=(1, 2))
         windows = window_partition(x, window)  # (batch * num_windows, n, d_model)
+        num_windows = windows.shape[0] // batch
+        n_prefix = 0
+        if cls_token is not None:
+            # window_partition is batch-major, so repeat_interleave lines the copies up
+            cls_copies = self.norm1(cls_token).repeat_interleave(num_windows, dim=0).unsqueeze(1)
+            windows = torch.cat([cls_copies, windows], dim=1)  # (batch * num_windows, 1 + n, d_model)
+            n_prefix = 1
 
         mask = None
         if shift:
@@ -161,14 +200,24 @@ class SwinBlock(nn.Module):
                 padding = (padding & ~all_masked[:, None])[:, None, :]  # (batch * num_windows, 1, n)
             padding = torch.zeros_like(padding, dtype=x.dtype).masked_fill(padding, float("-inf"))
             mask = padding if mask is None else mask + padding
+        if mask is not None and n_prefix:
+            # the CLS key is never masked (and nor is its query row, when the mask has rows)
+            mask = F.pad(mask, (n_prefix, 0, n_prefix if mask.shape[1] > 1 else 0, 0))
 
-        windows = self.attn(windows, mask)
+        windows = self.attn(windows, mask, n_prefix=n_prefix)
+        if n_prefix:
+            cls_update = windows[:, 0].view(batch, num_windows, d_model).mean(dim=1)  # (batch, d_model)
+            windows = windows[:, n_prefix:]
         x = window_reverse(windows, window, grid, grid)
         if shift:
             x = torch.roll(x, shifts=(shift, shift), dims=(1, 2))
 
         x = shortcut + self.drop(x.reshape(batch, n_tokens, d_model))
-        return x + self.mlp(self.norm2(x))
+        x = x + self.mlp(self.norm2(x))
+        if cls_token is None:
+            return x
+        cls_token = cls_token + self.drop(cls_update)
+        return x, cls_token + self.mlp(self.norm2(cls_token))
 
 
 class SwinTransformer(nn.Module):
@@ -190,11 +239,19 @@ class SwinTransformer(nn.Module):
     normalization, not the [-1, 1] normalization of train.py's default ViT
     image processor; fine-tuning absorbs the difference, but passing a
     matching --model image processor is closer to how the weights were
-    trained."""
+    trained.
+
+    cond_dim (e.g. 768 for HeatmapRegressor's global_token) adds a
+    conditioning CLS token, like VisionTransformer's: forward's `cond`
+    (batch, cond_dim) is projected to d_model and passed through every
+    SwinBlock alongside the patch tokens (see SwinBlock.forward), then
+    dropped before the head, so output shapes don't change. Pretrained Swin-T
+    has no CLS token, so unlike VisionTransformer's it starts fresh, and it
+    perturbs the pretrained stage-1 blocks from the first step."""
 
     def __init__(self, in_channels=3, image_size=224, grid_size=56, d_model=256,
                  num_heads=8, num_layers=4, dropout=0.1, window_size=7,
-                 pretrained=False, load_pretrained_weights=True):
+                 pretrained=False, load_pretrained_weights=True, cond_dim=None):
         super().__init__()
         assert image_size % grid_size == 0, "image_size must be divisible by grid_size"
         assert grid_size % window_size == 0, "grid_size must be divisible by window_size"
@@ -211,6 +268,9 @@ class SwinTransformer(nn.Module):
         self.num_layers = num_layers
 
         self.patch_embed = nn.Conv2d(in_channels, d_model, kernel_size=patch_size, stride=patch_size)
+        self.cond_dim = cond_dim
+        if cond_dim is not None:
+            self.cond_proj = nn.Linear(cond_dim, d_model)
         # Swin-T normalizes its patch embeddings; from scratch keeps none
         self.patch_norm = nn.LayerNorm(d_model) if pretrained else nn.Identity()
         # alternate regular (W-MSA) and shifted (SW-MSA) window blocks; no
@@ -235,25 +295,14 @@ class SwinTransformer(nn.Module):
         features = swin_t(weights=Swin_T_Weights.DEFAULT).features
         conv, norm = features[0][0], features[0][2]
 
-        weight = conv.weight  # (96, 3, 4, 4)
-        if in_channels == 4:
-            # segmentation channel: initialized to the mean of the RGB filters,
-            # like cnn_based_models._expand_stem_conv
-            weight = torch.cat([weight, weight.mean(dim=1, keepdim=True)], dim=1)
-        self.patch_embed.weight.copy_(weight)
+        self.patch_embed.weight.copy_(_tv_patch_embed_weight(conv, in_channels))
         self.patch_embed.bias.copy_(conv.bias)
         self.patch_norm.load_state_dict(norm.state_dict())
 
         for layer, tv_block in zip(self.layers, features[1]):
-            layer.norm1.load_state_dict(tv_block.norm1.state_dict())
-            layer.norm2.load_state_dict(tv_block.norm2.state_dict())
-            layer.attn.qkv.load_state_dict(tv_block.attn.qkv.state_dict())
-            layer.attn.proj.load_state_dict(tv_block.attn.proj.state_dict())
-            layer.attn.relative_position_bias_table.copy_(tv_block.attn.relative_position_bias_table)
-            layer.mlp[0].load_state_dict(tv_block.mlp[0].state_dict())
-            layer.mlp[3].load_state_dict(tv_block.mlp[3].state_dict())
+            _copy_tv_block(layer, tv_block)
 
-    def forward(self, x, return_all_layers=False, key_padding_mask=None):
+    def forward(self, x, return_all_layers=False, key_padding_mask=None, cond=None):
         """Same contract as VisionTransformer.forward.
 
         x: (batch, in_channels, image_size, image_size).
@@ -265,14 +314,22 @@ class SwinTransformer(nn.Module):
         list of every layer's own token output (each (batch, N, d_model)).
 
         key_padding_mask: optional (batch, N) bool, True for tokens that no
-        other token may attend to (e.g. tokens outside the road mask)."""
+        other token may attend to (e.g. tokens outside the road mask).
+
+        cond: optional (batch, cond_dim) conditioning vector, used as a CLS
+        token (requires cond_dim; see the class docstring). It's never
+        masked, and it's not part of any returned token output."""
         tokens = self.patch_embed(x)  # (batch, d_model, grid_size, grid_size)
         batch, d_model, gh, gw = tokens.shape
         tokens = self.patch_norm(tokens.flatten(2).transpose(1, 2))  # (batch, N, d_model)
+        cls_token = self.cond_proj(cond) if cond is not None else None  # (batch, d_model)
 
         layer_outputs = []
         for layer in self.layers:
-            tokens = layer(tokens, key_padding_mask=key_padding_mask)
+            if cls_token is None:
+                tokens = layer(tokens, key_padding_mask=key_padding_mask)
+            else:
+                tokens, cls_token = layer(tokens, key_padding_mask=key_padding_mask, cls_token=cls_token)
             layer_outputs.append(tokens)
         if return_all_layers:
             return layer_outputs
@@ -311,17 +368,31 @@ class SwinTransformerHierarchical(nn.Module):
         channels:  96        192       384        768
         stride:    4         8         16         32
 
-    Trained from scratch (no pretrained weights), like SwinTransformer."""
+    pretrained=True initializes it from torchvision's ImageNet Swin-T
+    (swin_t, Swin_T_Weights.DEFAULT), whose sizes are this class's defaults:
+    the patch embedding (+ its LayerNorm), every block and every PatchMerging,
+    and Swin-T's final norm as the stage-4 output norm. The stage 1-3 output
+    norms have no pretrained counterpart and start fresh. Same normalization
+    caveat as SwinTransformer (Swin-T was trained with ImageNet mean/std).
+    load_pretrained_weights=False builds the pretrained architecture without
+    downloading weights (e.g. when a checkpoint's state_dict will be loaded
+    right after). Otherwise trained from scratch."""
 
     def __init__(self, in_channels=3, image_size=224, embed_dim=96, depths=(2, 2, 6, 2),
-                 num_heads=(3, 6, 12, 24), window_size=7, dropout=0.1):
+                 num_heads=(3, 6, 12, 24), window_size=7, dropout=0.1,
+                 pretrained=False, load_pretrained_weights=True):
         super().__init__()
+        if pretrained:
+            assert (embed_dim, tuple(depths), tuple(num_heads), window_size) == (96, (2, 2, 6, 2), (3, 6, 12, 24), 7), \
+                "pretrained Swin-T needs embed_dim=96, depths=(2, 2, 6, 2), num_heads=(3, 6, 12, 24), window_size=7"
         patch_size = 4
         grid = image_size // patch_size
         assert grid % (window_size * 2 ** (len(depths) - 1)) == 0, \
             "image_size // 4 must be divisible by window_size * 2^(num_stages - 1)"
 
         self.patch_embed = nn.Conv2d(in_channels, embed_dim, kernel_size=patch_size, stride=patch_size)
+        # Swin-T normalizes its patch embeddings; from scratch keeps none
+        self.patch_norm = nn.LayerNorm(embed_dim) if pretrained else nn.Identity()
 
         self.stages = nn.ModuleList()
         self.merges = nn.ModuleList()
@@ -343,6 +414,27 @@ class SwinTransformerHierarchical(nn.Module):
                 d_model *= 2
                 grid //= 2
 
+        if pretrained and load_pretrained_weights:
+            self._load_pretrained(in_channels)
+
+    @torch.no_grad()
+    def _load_pretrained(self, in_channels):
+        """Copies torchvision Swin-T into this module: features alternates
+        [patch embedding, stage 1, merge, stage 2, merge, stage 3, merge, stage 4]."""
+        tv_swin = swin_t(weights=Swin_T_Weights.DEFAULT)
+        features = tv_swin.features
+        conv, norm = features[0][0], features[0][2]
+        self.patch_embed.weight.copy_(_tv_patch_embed_weight(conv, in_channels))
+        self.patch_embed.bias.copy_(conv.bias)
+        self.patch_norm.load_state_dict(norm.state_dict())
+
+        for blocks, tv_blocks in zip(self.stages, features[1::2]):
+            for block, tv_block in zip(blocks, tv_blocks):
+                _copy_tv_block(block, tv_block)
+        for merge, tv_merge in zip(self.merges, features[2::2]):
+            merge.load_state_dict(tv_merge.state_dict())
+        self.norms[-1].load_state_dict(tv_swin.norm.state_dict())
+
     def forward(self, x, key_padding_mask=None):
         """x: (batch, in_channels, image_size, image_size).
 
@@ -356,7 +448,7 @@ class SwinTransformerHierarchical(nn.Module):
         [4, 8, 16, 32] -- same contract as ConvNeXtMultiScaleEncoder.forward."""
         tokens = self.patch_embed(x)  # (batch, embed_dim, grid, grid)
         batch, _, grid, _ = tokens.shape
-        tokens = tokens.flatten(2).transpose(1, 2)  # (batch, N, embed_dim)
+        tokens = self.patch_norm(tokens.flatten(2).transpose(1, 2))  # (batch, N, embed_dim)
 
         features = []
         for i, (blocks, norm) in enumerate(zip(self.stages, self.norms)):
