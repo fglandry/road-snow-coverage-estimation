@@ -4,9 +4,11 @@ during training (for the teacher pattern correlation loss).
 
 Heatmaps are saved as float16 (H, W) tensors in [0, score_max], one file per
 image, at <teacher_path>/teacher_heatmaps/<split>/<image stem>.pt (see
-teacher_heatmap_path).
+teacher_heatmap_path), next to a config.json recording the teacher's logit
+grid shape (see teacher_grid_shape).
 """
 
+import json
 from pathlib import Path
 
 import torch
@@ -20,6 +22,15 @@ from models.heatmap_model import load_checkpoint as load_heatmap_checkpoint
 def teacher_heatmap_path(teacher_path, split, image_path):
     """Where the teacher's heatmap for `image_path` (in `split`) is stored."""
     return Path(teacher_path) / "teacher_heatmaps" / split / f"{Path(image_path).stem}.pt"
+
+
+def teacher_grid_shape(teacher_path):
+    """(h, w) of the teacher's logit grid (its heatmaps are that grid
+    upsampled), saved by precompute_teacher_heatmaps, or None if unknown."""
+    config_path = Path(teacher_path) / "teacher_heatmaps" / "config.json"
+    if not config_path.exists():
+        return None
+    return tuple(json.loads(config_path.read_text())["grid_shape"])
 
 
 def load_teacher(teacher_path, device):
@@ -36,9 +47,21 @@ def precompute_teacher_heatmaps(teacher_path, dataset_dir, device, splits=("trai
                                 overwrite=False):
     """Runs the teacher over every image of `splits` (without augmentation)
     and saves its heatmaps. Images that already have a saved heatmap are
-    skipped unless `overwrite`, so re-running only fills in what's missing."""
+    skipped unless `overwrite`, so re-running only fills in what's missing.
+    Also records the teacher's logit grid shape (see teacher_grid_shape)."""
     teacher, image_processor = load_teacher(teacher_path, device)
     print(f"Loaded teacher from {teacher_path}")
+
+    config_path = Path(teacher_path) / "teacher_heatmaps" / "config.json"
+    if overwrite or not config_path.exists():
+        # one image is enough: the grid only depends on the (fixed) input size
+        dataset = RoadSnowDataset(Path(dataset_dir) / splits[0], image_processor, history_len=0,
+                                  mask_pixel_values_with_segmentation=mask_pixel_values_with_segmentation)
+        pixel_values, segmentation, *_ = collate_batch([dataset[0]])
+        teacher(pixel_values=pixel_values.to(device), segmentation=segmentation.to(device))
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(json.dumps({"grid_shape": list(teacher.grid_shape)}, indent=2))
+    print(f"  teacher logit grid: {teacher_grid_shape(teacher_path)}")
 
     for split in splits:
         dataset = RoadSnowDataset(
