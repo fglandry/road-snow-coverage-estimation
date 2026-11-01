@@ -12,6 +12,7 @@ Architecture: ConvNeXt-Tiny encoder (multi-scale features at strides
 4/8/16/32) -> a standard top-down FPN decoder -> 1x1 conv head -> sigmoid*10.
 """
 
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,7 +25,7 @@ from models.model import load_checkpoint as load_regressor_checkpoint
 from models.model import load_checkpoint as load_regressor_checkpoint
 from models.cnn_based_models import ConvNeXtMultiScaleEncoder, FPNDecoder, UNetDecoder
 from models.swin_transformer import SwinTransformer, SwinTransformerHierarchical
-from models.vision_transformer import VisionTransformer, ViTLayerFusion
+from models.vision_transformer import VisionTransformer, VisionTransformerWindowed, ViTLayerFusion
 
 
 class HeatmapRegressor(nn.Module):
@@ -65,6 +66,13 @@ class HeatmapRegressor(nn.Module):
     VisionTransformer (global attention). The two are interchangeable: same
     inputs, outputs and key_padding_mask handling -- persisted through
     save/load_checkpoint since their state_dict keys differ.
+
+    use_windowed_vit=True (when use_swin_transformer is False) builds
+    VisionTransformerWindowed instead of VisionTransformer: same weights and
+    pretrained loading, but each token only attends to the tokens within
+    window_radius of it on the grid (plus the global_token CLS token) --
+    persisted through save/load_checkpoint (same state_dict keys, but it
+    changes what the model computes).
     """
 
     def __init__(self, 
@@ -75,14 +83,18 @@ class HeatmapRegressor(nn.Module):
                  spread_weight=0.0, #0.1
                  smooth_gamma=1.0, # 5.0
                  smooth_weight=0.0, # 0.2, # 0.2
-                 teacher_weight=1.0,
-                 teacher_loss="centered_mse",
-                 teacher_loss_on_grid=True,
+                 teacher_structural_weight=1.0, # 1.0
+                 teacher_structural_loss="centered_mse",
+                 teacher_structural_loss_on_grid=True,
+                 teacher_coarse_weight=1.0,
+                 teacher_mse_weight=1.0,
                  use_encoder_decoder=False,
                  use_unet_decoder=False,
                  use_vit_skip_connections=False,
-                 use_swin_transformer=False,
+                 use_swin_transformer=True,
                  use_swin_hierarchical=False,
+                 use_windowed_vit=False,
+                 window_radius=8,
                  use_global_encoder_token=True,
                  load_global_encoder=False,
                  global_encoder_checkpoint="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20261026_182201_vit_backbone/best",
@@ -101,6 +113,8 @@ class HeatmapRegressor(nn.Module):
         self.use_unet_decoder = use_unet_decoder
         self.use_swin_transformer = use_swin_transformer
         self.use_swin_hierarchical = use_swin_hierarchical
+        self.use_windowed_vit = use_windowed_vit
+        self.window_radius = window_radius
         self.pretrained_vit = pretrained_vit
         self.pretrained_swin = pretrained_swin
         self.pretrained_swin_hierarchical = pretrained_swin_hierarchical
@@ -115,17 +129,35 @@ class HeatmapRegressor(nn.Module):
         self.smooth_gamma = smooth_gamma
         self.smooth_weight = smooth_weight
         # teacher pattern correlation term added to the loss (see _pattern_loss); 0 disables it
-        self.teacher_weight = teacher_weight
+        self.teacher_structural_weight = teacher_structural_weight
         # "correlation" (_pattern_loss: the teacher's pattern only), or
         # "centered_mse" / "centered_l1" (_centered_loss: its pattern and
         # contrast; l1 blurs less when edge positions are uncertain)
-        if teacher_loss not in ("correlation", "centered_mse", "centered_l1"):
-            raise ValueError(f"teacher_loss must be 'correlation', 'centered_mse' or 'centered_l1', got {teacher_loss!r}")
-        self.teacher_loss = teacher_loss
-        # compare with the teacher at the logit grid's resolution (see
-        # _pool_to_grid) instead of full resolution, so small misalignments
-        # within a grid cell cost nothing
-        self.teacher_loss_on_grid = teacher_loss_on_grid
+        if teacher_structural_loss not in ("correlation", "centered_mse", "centered_l1"):
+            raise ValueError(f"teacher_structural_loss must be 'correlation', 'centered_mse' or 'centered_l1', got {teacher_structural_loss!r}")
+        self.teacher_structural_loss = teacher_structural_loss
+        # compare with the teacher at the coarser of the student's and the
+        # teacher's logit grids (see _pool_to_grid) instead of full resolution,
+        # so small misalignments within a grid cell cost nothing, and a coarser
+        # teacher's upsampling blur isn't copied
+        self.teacher_structural_loss_on_grid = teacher_structural_loss_on_grid
+        # teacher cell consistency term added to the loss (see _cell_loss); 0 disables it
+        self.teacher_coarse_weight = teacher_coarse_weight
+        # same term as teacher_coarse_weight's, for train.py's --teacher, but on
+        # the student's own grid (see forward's teacher_heatmap); 0 disables it
+        self.teacher_mse_weight = teacher_mse_weight
+        # the teacher's (h, w) logit grid, set by train.py from the teacher
+        # heatmap cache (see utils/teacher_heatmaps.py); None: unknown, so
+        # teacher_structural_loss_on_grid uses the student's grid only
+        self.teacher_structural_grid_shape = None
+        # same, for the coarse teacher of the cell consistency term (train.py's --teacher-coarse)
+        self.teacher_coarse_grid_shape = None
+        # and for --teacher's: only checked against the student's grid
+        self.teacher_grid_shape = None
+        # (h, w) of the last forward's logit grid, before upsampling (read by
+        # utils/teacher_heatmaps.py when this model is a teacher)
+        self.grid_shape = None
+        self._warned_teacher_grid = False
         self.use_global_encoder_token = use_global_encoder_token
         self.global_encoder_checkpoint = global_encoder_checkpoint
         # VisionTransformer's shape-determining hyperparameters, kept as
@@ -178,9 +210,12 @@ class HeatmapRegressor(nn.Module):
         else:
             # pretrained_vit: ViT weights from Hugging Face (see VisionTransformer);
             # `pretrained` is False when load_checkpoint rebuilds the model, so
-            # the weights aren't downloaded just to be overwritten
-            self.patch_transformer = VisionTransformer(
-                **transformer_kwargs, pretrained=pretrained_vit, load_pretrained_weights=pretrained,
+            # the weights aren't downloaded just to be overwritten.
+            # use_windowed_vit: local attention within window_radius (see VisionTransformerWindowed)
+            vit_kwargs = dict(window_radius=window_radius) if use_windowed_vit else {}
+            vit_class = VisionTransformerWindowed if use_windowed_vit else VisionTransformer
+            self.patch_transformer = vit_class(
+                **transformer_kwargs, **vit_kwargs, pretrained=pretrained_vit, load_pretrained_weights=pretrained,
                 cond_dim=cond_dim,
             )
         if use_vit_skip_connections:
@@ -206,6 +241,8 @@ class HeatmapRegressor(nn.Module):
     def forward(self, pixel_values, segmentation,
                 labels=None,
                 mask_image=False,
+                teacher_structural_heatmap=None,
+                teacher_coarse_heatmap=None,
                 teacher_heatmap=None,
                 global_token=None,
                 **kwargs):
@@ -222,10 +259,20 @@ class HeatmapRegressor(nn.Module):
             independent of use_segmentation_channel, which only controls
             whether the mask is also concatenated as an extra input channel.
 
-        teacher_heatmap: optional (batch, H, W) heatmap from a teacher
+        teacher_structural_heatmap: optional (batch, H, W) heatmap from a teacher
             HeatmapRegressor (precomputed, see utils/teacher_heatmaps.py);
-            with teacher_weight > 0, adds the teacher term chosen by
-            teacher_loss (see _pattern_loss / _centered_loss).
+            with teacher_structural_weight > 0, adds the teacher term chosen by
+            teacher_structural_loss (see _pattern_loss / _centered_loss), and with
+            teacher_coarse_weight > 0 the cell consistency term (see _cell_loss).
+
+        teacher_coarse_heatmap: optional (batch, H, W) heatmap from a second
+            teacher (precomputed the same way), used instead of
+            teacher_structural_heatmap by the cell consistency term.
+
+        teacher_heatmap: optional (batch, H, W) heatmap from a third teacher
+            (precomputed the same way), meant to share the student's grid;
+            with teacher_mse_weight > 0, adds the cell consistency term (see
+            _cell_loss) against it on the student's own grid.
 
         patch_token_transformer: if True, use VisionTransformer (a coarse
             grid_size x grid_size patch-token transformer) instead of the CNN
@@ -285,6 +332,7 @@ class HeatmapRegressor(nn.Module):
             decoded = self.decoder(features)
             logits = self.head(decoded)
         grid_logits = logits  # before upsampling, for _smoothness_loss
+        self.grid_shape = tuple(grid_logits.shape[-2:])
         logits = F.interpolate(logits, size=(height, width), mode="bilinear", align_corners=False)
         heatmap = torch.sigmoid(logits).squeeze(1) * self.score_max  # (batch, H, W)
 
@@ -303,16 +351,38 @@ class HeatmapRegressor(nn.Module):
                 grid_heatmap = torch.sigmoid(grid_logits).squeeze(1) * self.score_max
                 smooth_loss = _smoothness_loss(grid_heatmap, pixel_values, segmentation, self.score_max, self.smooth_gamma)
                 loss = loss + self.smooth_weight * smooth_loss
-            if self.teacher_weight > 0 and teacher_heatmap is not None:
-                student, teacher, road = heatmap, teacher_heatmap, segmentation
-                if self.teacher_loss_on_grid:
-                    student, teacher, road = _pool_to_grid(heatmap, teacher_heatmap, segmentation, grid_logits.shape[-2:])
-                if self.teacher_loss == "correlation":
-                    teacher_loss = _pattern_loss(student, teacher, road, labels, self.score_max)
+            if self.teacher_structural_weight > 0 and teacher_structural_heatmap is not None:
+                student, teacher, road = heatmap, teacher_structural_heatmap, segmentation
+                if self.teacher_structural_loss_on_grid:
+                    # the teacher's heatmap holds no detail finer than its own grid
+                    size = self.grid_shape
+                    if self.teacher_structural_grid_shape is not None:
+                        size = tuple(min(s, t) for s, t in zip(size, self.teacher_structural_grid_shape))
+                    student, teacher, road = _pool_to_grid(heatmap, teacher_structural_heatmap, segmentation, size)
+                if self.teacher_structural_loss == "correlation":
+                    structural_loss = _pattern_loss(student, teacher, road, labels, self.score_max)
                 else:
-                    teacher_loss = _centered_loss(student, teacher, road, labels, self.score_max,
-                                                  squared=self.teacher_loss == "centered_mse")
-                loss = loss + self.teacher_weight * teacher_loss
+                    structural_loss = _centered_loss(student, teacher, road, labels, self.score_max,
+                                                     squared=self.teacher_structural_loss == "centered_mse")
+                loss = loss + self.teacher_structural_weight * structural_loss
+            # the coarse teacher if given, otherwise the structural one
+            if teacher_coarse_heatmap is not None:
+                coarse_teacher, coarse_grid_shape = teacher_coarse_heatmap, self.teacher_coarse_grid_shape
+            else:
+                coarse_teacher, coarse_grid_shape = teacher_structural_heatmap, self.teacher_structural_grid_shape
+            if self.teacher_coarse_weight > 0 and coarse_teacher is not None:
+                # on the teacher's own grid: each cell is one teacher token
+                size = coarse_grid_shape if coarse_grid_shape is not None else self.grid_shape
+                student, teacher, road = _pool_to_grid(heatmap, coarse_teacher, segmentation, size)
+                loss = loss + self.teacher_coarse_weight * _cell_loss(student, teacher, road)
+            if self.teacher_mse_weight > 0 and teacher_heatmap is not None:
+                if self.teacher_grid_shape is not None and self.teacher_grid_shape != self.grid_shape and not self._warned_teacher_grid:
+                    warnings.warn(f"--teacher's grid {self.teacher_grid_shape} differs from the student's {self.grid_shape}; "
+                                  f"comparing on the student's grid anyway")
+                    self._warned_teacher_grid = True
+                # on the student's own grid: each cell is one student token
+                student, teacher, road = _pool_to_grid(heatmap, teacher_heatmap, segmentation, self.grid_shape)
+                loss = loss + self.teacher_mse_weight * _cell_loss(student, teacher, road)
         return loss, preds, heatmap
 
 
@@ -444,6 +514,26 @@ def _centered_loss(heatmap, teacher_heatmap, segmentation, labels, score_max, sq
     return error[valid].mean()
 
 
+def _cell_loss(student, teacher, road):
+    """Squared error between the student's and the teacher's road-averaged
+    snow level in each cell of the teacher's grid (from _pool_to_grid), each
+    cell weighted by its road fraction, averaged over the batch. Unlike
+    _centered_loss the levels themselves are compared, not deviations from
+    the mean: the student's heatmap, summed over the road pixels of a teacher
+    cell, must equal the teacher's value there times that pixel count --
+    however it's distributed inside the cell. Weighting by road fraction
+    keeps cells with a sliver of road (a noisy average over a few pixels)
+    from counting as much as cells full of road, and makes the error the
+    per-road-pixel mean, like the main MSE. Samples without road are skipped;
+    returns 0 (with a grad_fn) if none has road."""
+    road_total = road.sum(dim=(1, 2))
+    error = ((student - teacher).pow(2) * road).sum(dim=(1, 2)) / road_total.clamp(min=1e-6)  # (batch,)
+    valid = road_total > 0
+    if not valid.any():
+        return student.sum() * 0
+    return error[valid].mean()
+
+
 def _pool_to_grid(heatmap, teacher_heatmap, segmentation, size):
     """Both (batch, H, W) heatmaps averaged over the road within each cell of
     a `size` grid (off-road pixels don't leak in), plus the (batch, h, w)
@@ -484,11 +574,15 @@ def save_checkpoint(model, image_processor, path):
         "spread_weight": model.spread_weight,
         "smooth_gamma": model.smooth_gamma,
         "smooth_weight": model.smooth_weight,
-        "teacher_weight": model.teacher_weight,
-        "teacher_loss": model.teacher_loss,
-        "teacher_loss_on_grid": model.teacher_loss_on_grid,
+        "teacher_structural_weight": model.teacher_structural_weight,
+        "teacher_structural_loss": model.teacher_structural_loss,
+        "teacher_structural_loss_on_grid": model.teacher_structural_loss_on_grid,
+        "teacher_coarse_weight": model.teacher_coarse_weight,
+        "teacher_mse_weight": model.teacher_mse_weight,
         "use_swin_transformer": model.use_swin_transformer,
         "use_swin_hierarchical": model.use_swin_hierarchical,
+        "use_windowed_vit": model.use_windowed_vit,
+        "window_radius": model.window_radius,
         "pretrained_vit": model.pretrained_vit,
         "pretrained_swin": model.pretrained_swin,
         "pretrained_swin_hierarchical": model.pretrained_swin_hierarchical,
@@ -525,11 +619,15 @@ def load_checkpoint(path, device):
         spread_weight=checkpoint.get("spread_weight", 0.0),
         smooth_gamma=checkpoint.get("smooth_gamma", 1.0),
         smooth_weight=checkpoint.get("smooth_weight", 0.0),
-        teacher_weight=checkpoint.get("teacher_weight", 0.0),
-        teacher_loss=checkpoint.get("teacher_loss", "correlation"),
-        teacher_loss_on_grid=checkpoint.get("teacher_loss_on_grid", False),
+        teacher_structural_weight=checkpoint.get("teacher_structural_weight", checkpoint.get("teacher_weight", 0.0)),
+        teacher_structural_loss=checkpoint.get("teacher_structural_loss", checkpoint.get("teacher_loss", "correlation")),
+        teacher_structural_loss_on_grid=checkpoint.get("teacher_structural_loss_on_grid", checkpoint.get("teacher_loss_on_grid", False)),
+        teacher_coarse_weight=checkpoint.get("teacher_coarse_weight", checkpoint.get("teacher_cell_weight", 0.0)),
+        teacher_mse_weight=checkpoint.get("teacher_mse_weight", 0.0),
         use_swin_transformer=checkpoint.get("use_swin_transformer", False),
         use_swin_hierarchical=checkpoint.get("use_swin_hierarchical", False),
+        use_windowed_vit=checkpoint.get("use_windowed_vit", False),
+        window_radius=checkpoint.get("window_radius", 2),
         pretrained_vit=checkpoint.get("pretrained_vit", False),
         pretrained_swin=checkpoint.get("pretrained_swin", False),
         pretrained_swin_hierarchical=checkpoint.get("pretrained_swin_hierarchical", False),

@@ -169,13 +169,134 @@ class VisionTransformer(nn.Module):
         if return_all_layers:
             layer_outputs = []
             for layer in self.transformer.layers:
-                tokens = layer(tokens, src_key_padding_mask=key_padding_mask)
+                tokens = self._run_layer(layer, tokens, key_padding_mask, n_prefix, gh, gw)
                 layer_outputs.append(tokens[:, n_prefix:])
             return layer_outputs
 
-        tokens = self.transformer(tokens, src_key_padding_mask=key_padding_mask)[:, n_prefix:]  # (batch, N, d_model)
+        for layer in self.transformer.layers:
+            tokens = self._run_layer(layer, tokens, key_padding_mask, n_prefix, gh, gw)
+        tokens = tokens[:, n_prefix:]  # (batch, N, d_model)
         logits = self.head(self.norm(tokens))  # (batch, N, 1)
         return logits.transpose(1, 2).reshape(batch, 1, gh, gw)
+
+    def _run_layer(self, layer, tokens, key_padding_mask, n_prefix, gh, gw):
+        """One transformer layer over (batch, n_prefix + N, d_model) tokens.
+        Global attention (VisionTransformerWindowed overrides this to restrict
+        attention to a local neighborhood). Looping over self.transformer.layers
+        with this equals calling self.transformer, which has no final norm."""
+        return layer(tokens, src_key_padding_mask=key_padding_mask)
+
+
+class VisionTransformerWindowed(VisionTransformer):
+    """VisionTransformer with local (sliding-window) attention: each patch
+    token only attends to the tokens at Chebyshev distance <= window_radius
+    on the grid_size x grid_size grid, i.e. the (2 * window_radius + 1)^2
+    neighborhood centered on it (clipped at the borders) -- e.g. with
+    window_radius=2, token (4, 8) attends to rows 2-6 and columns 6-10.
+    Every token has its own window centered on itself (no fixed partition,
+    so, unlike Swin, no shifting is needed for information to cross window
+    borders; the receptive field grows by window_radius per layer).
+
+    Everything else (patch embedding, pretrained loading, cond, outputs,
+    state_dict) is identical to VisionTransformer. The conditioning CLS
+    token (cond) stays global: it attends to every patch token and every
+    patch token attends to it. A token whose whole neighborhood is padded by
+    key_padding_mask (e.g. far from the road), with no CLS token to attend
+    to, attends to itself instead (otherwise its attention would be NaN).
+
+    Computed blockwise ("halo" attention), so only the scores inside each
+    neighborhood are ever computed: the grid is split into block_size x
+    block_size query blocks, and each block attends to itself plus a
+    window_radius-wide border (a (block_size + 2 * window_radius)^2 key
+    region), with a fixed mask removing, for each query, the keys of that
+    region beyond window_radius. Each token thus computes
+    (block_size + 2 * window_radius)^2 (+1 for the CLS token) scores instead
+    of N -- a large saving in time and memory at fine grids (grid 56,
+    radius 2: 145 vs 3137), little at coarse ones (grid 14: N = 196, and the
+    MLPs dominate anyway). block_size doesn't change results, only speed:
+    bigger blocks waste fewer keys on overlapping borders, smaller ones
+    compute fewer out-of-window scores."""
+
+    def __init__(self, *args, window_radius=8, block_size=8, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.window_radius = window_radius
+        self.block_size = block_size
+
+    def _run_layer(self, layer, tokens, key_padding_mask, n_prefix, gh, gw):
+        """Same computation as nn.TransformerEncoderLayer.forward, with
+        layer's own modules, except its self-attention is _windowed_attention."""
+        def self_attention_block(x):
+            return layer.dropout1(self._windowed_attention(layer.self_attn, x, key_padding_mask, n_prefix, gh, gw))
+
+        def feed_forward_block(x):
+            return layer.dropout2(layer.linear2(layer.dropout(layer.activation(layer.linear1(x)))))
+
+        if layer.norm_first:
+            tokens = tokens + self_attention_block(layer.norm1(tokens))
+            return tokens + feed_forward_block(layer.norm2(tokens))
+        tokens = layer.norm1(tokens + self_attention_block(tokens))
+        return layer.norm2(tokens + feed_forward_block(tokens))
+
+    def _windowed_attention(self, attn, x, key_padding_mask, n_prefix, gh, gw):
+        """attn's (nn.MultiheadAttention) multi-head self-attention over
+        x (batch, n_prefix + N, d_model), with each patch query restricted to
+        its window_radius neighborhood (see the class docstring)."""
+        batch, length, d_model = x.shape
+        heads = attn.num_heads
+        head_dim = d_model // heads
+        r = self.window_radius
+        b = min(self.block_size, gh, gw)
+        nby, nbx = -(-gh // b), -(-gw // b)  # number of blocks (grid padded up to multiples of b)
+        w = b + 2 * r  # key region side: the block plus its border
+        dropout_p = attn.dropout if self.training else 0.0
+
+        qkv = F.linear(x, attn.in_proj_weight, attn.in_proj_bias)
+        q, k, v = qkv.view(batch, length, 3, heads, head_dim).permute(2, 0, 3, 1, 4)  # each (batch, heads, L, head_dim)
+        valid = torch.ones(batch, length, dtype=torch.bool, device=x.device) if key_padding_mask is None else ~key_padding_mask
+
+        # patch queries: (batch * blocks, heads, b * b, head_dim)
+        q_patch = F.pad(q[:, :, n_prefix:].reshape(batch, heads, gh, gw, head_dim), (0, 0, 0, nbx * b - gw, 0, nby * b - gh))
+        q_patch = q_patch.view(batch, heads, nby, b, nbx, b, head_dim).permute(0, 2, 4, 1, 3, 5, 6)
+        q_patch = q_patch.reshape(batch * nby * nbx, heads, b * b, head_dim)
+
+        # their key regions: (batch * blocks, heads, w * w, head_dim), border
+        # and padding positions marked invalid
+        def key_regions(t):
+            t = F.pad(t[:, :, n_prefix:].reshape(batch, heads, gh, gw, head_dim), (0, 0, r, nbx * b - gw + r, r, nby * b - gh + r))
+            t = t.unfold(2, w, b).unfold(3, w, b)  # (batch, heads, nby, nbx, head_dim, w, w)
+            return t.permute(0, 2, 3, 1, 5, 6, 4).reshape(batch * nby * nbx, heads, w * w, head_dim)
+
+        k_patch, v_patch = key_regions(k), key_regions(v)
+        valid_grid = valid.new_zeros(batch, nby * b + 2 * r, nbx * b + 2 * r)
+        valid_grid[:, r:r + gh, r:r + gw] = valid[:, n_prefix:].view(batch, gh, gw)
+        valid_patch = valid_grid.unfold(1, w, b).unfold(2, w, b).reshape(batch * nby * nbx, 1, w * w)
+
+        # query (i, j) of a block sits at (i + r, j + r) of its key region
+        query_pos = torch.arange(b, device=x.device) + r
+        key_pos = torch.arange(w, device=x.device)
+        near = (key_pos[None, :] - query_pos[:, None]).abs() <= r  # (b, w)
+        in_window = (near[:, None, :, None] & near[None, :, None, :]).reshape(b * b, w * w)
+        allowed = in_window & valid_patch  # (batch * blocks, b * b, w * w)
+        if n_prefix == 0:
+            is_self = (query_pos[:, None] == key_pos[None, :])
+            is_self = (is_self[:, None, :, None] & is_self[None, :, None, :]).reshape(b * b, w * w)
+            isolated = ~allowed.any(dim=-1, keepdim=True)
+            allowed = allowed | (isolated & is_self)
+        else:
+            # the CLS token: a key of every block, never masked
+            k_patch = torch.cat([k[:, :, :n_prefix].repeat_interleave(nby * nbx, dim=0), k_patch], dim=2)
+            v_patch = torch.cat([v[:, :, :n_prefix].repeat_interleave(nby * nbx, dim=0), v_patch], dim=2)
+            allowed = F.pad(allowed, (n_prefix, 0), value=True)
+
+        out = F.scaled_dot_product_attention(q_patch, k_patch, v_patch, attn_mask=allowed.unsqueeze(1), dropout_p=dropout_p)
+        out = out.view(batch, nby, nbx, heads, b, b, head_dim).permute(0, 1, 4, 2, 5, 3, 6)
+        out = out.reshape(batch, nby * b, nbx * b, d_model)[:, :gh, :gw].reshape(batch, gh * gw, d_model)
+
+        if n_prefix:
+            # CLS queries: global attention over every (unpadded) token
+            out_prefix = F.scaled_dot_product_attention(q[:, :, :n_prefix], k, v, attn_mask=valid[:, None, None, :], dropout_p=dropout_p)
+            out = torch.cat([out_prefix.transpose(1, 2).reshape(batch, n_prefix, d_model), out], dim=1)
+        return attn.out_proj(out)
 
 
 class ViTLayerFusion(nn.Module):

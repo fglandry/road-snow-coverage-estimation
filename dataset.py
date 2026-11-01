@@ -40,12 +40,18 @@ class RoadSnowDataset(Dataset):
         mask_pixel_values_with_segmentation=False,
         track_loaded_filenames=False,
         augment=False,
-        teacher_heatmap_dir=None,
+        teacher_structural_heatmap_dir=None,
         global_token_dir=None,
+        teacher_coarse_heatmap_dir=None,
+        teacher_heatmap_dir=None,
     ):
         self.image_processor = image_processor
         # <teacher>/teacher_heatmaps/<split> (see utils/teacher_heatmaps.py): when
         # set, each sample also returns the teacher's precomputed (H, W) heatmap
+        self.teacher_structural_heatmap_dir = Path(teacher_structural_heatmap_dir) if teacher_structural_heatmap_dir is not None else None
+        # same, for a second (coarse) teacher (train.py's --teacher-coarse)
+        self.teacher_coarse_heatmap_dir = Path(teacher_coarse_heatmap_dir) if teacher_coarse_heatmap_dir is not None else None
+        # and for a third teacher, compared at the student's own grid (train.py's --teacher)
         self.teacher_heatmap_dir = Path(teacher_heatmap_dir) if teacher_heatmap_dir is not None else None
         # <global encoder>/global_tokens[_masked]/<split> (see utils/global_tokens.py):
         # when set, each sample also returns HeatmapRegressor's precomputed global token
@@ -257,9 +263,15 @@ class RoadSnowDataset(Dataset):
         history_frames = [frame for _, _, frame, _ in history]
         history_segmentations = [seg for _, _, _, seg in history]
 
+        teacher_structural_heatmap = None
+        if self.teacher_structural_heatmap_dir is not None:
+            teacher_structural_heatmap = torch.load(self.teacher_structural_heatmap_dir / f"{path.stem}.pt", weights_only=True).float()
         teacher_heatmap = None
         if self.teacher_heatmap_dir is not None:
             teacher_heatmap = torch.load(self.teacher_heatmap_dir / f"{path.stem}.pt", weights_only=True).float()
+        teacher_coarse_heatmap = None
+        if self.teacher_coarse_heatmap_dir is not None:
+            teacher_coarse_heatmap = torch.load(self.teacher_coarse_heatmap_dir / f"{path.stem}.pt", weights_only=True).float()
         # a whole-image embedding: not geometrically augmented below
         global_token = None
         if self.global_token_dir is not None:
@@ -280,8 +292,12 @@ class RoadSnowDataset(Dataset):
                     None if seg is None else self._geometric_augment(seg, flip, angle, nearest)
                     for seg in history_segmentations
                 ]
+                if teacher_structural_heatmap is not None:
+                    teacher_structural_heatmap = self._geometric_augment(teacher_structural_heatmap, flip, angle, bilinear)
                 if teacher_heatmap is not None:
                     teacher_heatmap = self._geometric_augment(teacher_heatmap, flip, angle, bilinear)
+                if teacher_coarse_heatmap is not None:
+                    teacher_coarse_heatmap = self._geometric_augment(teacher_coarse_heatmap, flip, angle, bilinear)
 
         if self.mask_pixel_values_with_segmentation:
             pixel_values = self._apply_segmentation_mask(pixel_values, segmentation)
@@ -311,7 +327,10 @@ class RoadSnowDataset(Dataset):
             torch.tensor(label, dtype=torch.float32),
         )
         extras = {
-            name: value for name, value in (("teacher_heatmap", teacher_heatmap), ("global_token", global_token))
+            name: value for name, value in (
+                ("teacher_structural_heatmap", teacher_structural_heatmap), ("global_token", global_token),
+                ("teacher_coarse_heatmap", teacher_coarse_heatmap), ("teacher_heatmap", teacher_heatmap),
+            )
             if value is not None
         }
         if extras:
@@ -324,8 +343,10 @@ def collate_batch(batch):
     being None for every sample in the batch (see RoadSnowDataset.__getitem__ with
     track_loaded_filenames on) -- torch's default_collate can't stack a batch of
     Nones, so that field is instead passed through as a single None. A 7th
-    field (a dict of extras: the teacher heatmap with teacher_heatmap_dir set,
-    the global token with global_token_dir set) is stacked key by key."""
+    field (a dict of extras: the structural teacher heatmap with
+    teacher_structural_heatmap_dir set, the global token with global_token_dir
+    set, the coarse teacher heatmap with teacher_coarse_heatmap_dir set, the
+    teacher heatmap with teacher_heatmap_dir set) is stacked key by key."""
     pixel_values, segmentation, segmentation_history, history_pixel_values, timestamps, labels, *extras = zip(*batch)
     return (
         torch.stack(pixel_values),
