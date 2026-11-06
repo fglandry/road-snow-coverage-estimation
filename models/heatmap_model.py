@@ -101,10 +101,10 @@ class HeatmapRegressor(nn.Module):
                  train_global_encoder=False,
                  pretrained=True,
                  pretrained_vit=True,
-                 pretrained_swin=True,
+                 pretrained_swin=False,
                  pretrained_swin_hierarchical=True,
                  fpn_channels=256,
-                 grid_size=56, 
+                 grid_size=224, 
                  transformer_d_model=256, 
                  transformer_heads=8, 
                  transformer_layers=4):
@@ -366,10 +366,10 @@ class HeatmapRegressor(nn.Module):
                                                      squared=self.teacher_structural_loss == "centered_mse")
                 loss = loss + self.teacher_structural_weight * structural_loss
             # the coarse teacher if given, otherwise the structural one
-            if teacher_coarse_heatmap is not None:
-                coarse_teacher, coarse_grid_shape = teacher_coarse_heatmap, self.teacher_coarse_grid_shape
-            else:
-                coarse_teacher, coarse_grid_shape = teacher_structural_heatmap, self.teacher_structural_grid_shape
+            #if teacher_coarse_heatmap is not None:
+            coarse_teacher, coarse_grid_shape = teacher_coarse_heatmap, self.teacher_coarse_grid_shape
+            #else:
+            #    coarse_teacher, coarse_grid_shape = teacher_structural_heatmap, self.teacher_structural_grid_shape
             if self.teacher_coarse_weight > 0 and coarse_teacher is not None:
                 # on the teacher's own grid: each cell is one teacher token
                 size = coarse_grid_shape if coarse_grid_shape is not None else self.grid_shape

@@ -30,6 +30,7 @@ from utils.heatmap_viz import visualize_heatmaps
 from utils.patch_predictions_viz import visualize_patch_predictions
 from utils.global_tokens import global_token_dir, precompute_global_tokens
 from utils.teacher_heatmaps import precompute_teacher_heatmaps, teacher_grid_shape, teacher_heatmap_path
+from utils.structure_metrics import evaluate_structure
 
 DATASET_DIR = Path(__file__).resolve().parent / "dataset" / "stratified"
 RAW_DATASET_DIR = Path(__file__).resolve().parent / "dataset" / "dataset"
@@ -61,11 +62,24 @@ def build_model(args, history_len):
     (HeatmapRegressor, SnowCoverageEmbeddingRegressor, SnowCoverageRegressor).
     """
     image_processor = AutoImageProcessor.from_pretrained(args.model)
+    grid_kwargs = {}
+    if args.grid_size is not None:
+        grid_kwargs["grid_size"] = args.grid_size
+    if getattr(args, "init_from", None):
+        # the backbone the --init-from checkpoint was saved with (same fallback as load_checkpoint)
+        checkpoint = torch.load(Path(args.init_from) / "model.pt", map_location="cpu", weights_only=True)
+        grid_kwargs["use_swin_transformer"] = checkpoint.get("use_swin_transformer", False)
+    elif args.test_only_path and (args.use_heatmap_regressor or args.train_teacher):
+        # the tested checkpoint is loaded later; this model must only be buildable,
+        # so give it the checkpoint's backbone and grid rather than the current defaults
+        checkpoint = torch.load(Path(args.test_only_path) / "model.pt", map_location="cpu", weights_only=True)
+        grid_kwargs["use_swin_transformer"] = checkpoint.get("use_swin_transformer", False)
+        grid_kwargs["grid_size"] = checkpoint.get("grid_size", 8)
     if args.train_teacher:
-        model = HeatmapRegressor(**TEACHER_CONFIG)
+        model = HeatmapRegressor(**{**TEACHER_CONFIG, **grid_kwargs})
     elif args.use_heatmap_regressor:
         # precomputed global tokens: no need to keep the global encoder in memory
-        model = HeatmapRegressor(load_global_encoder=not args.cache_global_tokens)
+        model = HeatmapRegressor(load_global_encoder=not args.cache_global_tokens, **grid_kwargs)
     elif args.encoder_only:
         model = SnowCoverageEmbeddingRegressor(args.model)
     else:
@@ -207,7 +221,8 @@ def str_to_bool(value):
     raise argparse.ArgumentTypeError(f"expected true or false, got {value!r}")
 
 
-def main():
+def build_parser():
+    """train.py's argument parser (also read by training_recipe.py for its defaults)."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="google/vit-base-patch16-224-in21k", help="Hugging Face model checkpoint")
     parser.add_argument("--dataset-dir", default=str(DATASET_DIR), help="Directory containing train/val/test subfolders")
@@ -215,8 +230,8 @@ def main():
     parser.add_argument("--history-len", type=int, default=7, help="Number of past frames to feed the model alongside the current one")
     parser.add_argument("--output-dir", default="checkpoints", help="Where to save checkpoints (best, and per-epoch if --save-every-epoch)")
     parser.add_argument("--save-every-epoch", action="store_true", help="In addition to the best checkpoint, save one at the end of every epoch to <run_dir>/epoch_<N>")
-    parser.add_argument("--epochs", type=int, default=100)
-    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--debug", action="store_true", help="Save a plot of the 10 history frames + current frame for every training sample fetched, to debug_samples/")
@@ -226,21 +241,31 @@ def main():
     parser.add_argument("--encoder-only", type=str_to_bool, default=False, help="true/false: use the single-frame SnowCoverageEmbeddingRegressor instead of the temporal SnowCoverageRegressor")
     parser.add_argument("--use-heatmap-regressor", action="store_true", help="Use HeatmapRegressor (heatmap_model.py) instead, a model that predicts a dense per-pixel snow-level map, supervised by averaging it over the segmented (road) area only. Takes priority over --encoder-only. Its options are HeatmapRegressor's constructor parameters")
     parser.add_argument("--test-only-path", default=None)
+    parser.add_argument("--init-from", default=None, help="HeatmapRegressor checkpoint dir to initialize the model's weights from before training (same architecture required; only the weights, not the optimizer)")
+    parser.add_argument("--grid-size", type=int, default=None, help="HeatmapRegressor's logit grid size (default: the model's own default). Must divide 224 (and be 56 with the pretrained Swin backbone)")
     #parser.add_argument("--teacher-structural", default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20261027_201109_teacher/best", help="Path to a teacher HeatmapRegressor checkpoint dir (e.g. checkpoints/DV_20261027_201109_teacher/best). When set, its heatmaps for every train/val/test image are precomputed to <teacher>/teacher_heatmaps/<split>/ (already-saved ones are skipped)")
     parser.add_argument("--teacher-structural", 
-                        default=None, #default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/20261031_164846/best",
+                        default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20261027_201109_teacher/best", #default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/20261031_164846/best",
                         help="Path to a teacher HeatmapRegressor checkpoint dir (e.g. checkpoints/DV_20261027_201109_teacher/best). When set, its heatmaps for every train/val/test image are precomputed to <teacher>/teacher_heatmaps/<split>/ (already-saved ones are skipped)")
     #parser.add_argument("--teacher-structural", default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/20261031_095630/best", help="Path to a teacher HeatmapRegressor checkpoint dir (e.g. checkpoints/DV_20261027_201109_teacher/best). When set, its heatmaps for every train/val/test image are precomputed to <teacher>/teacher_heatmaps/<split>/ (already-saved ones are skipped)")
     #parser.add_argument("--teacher-coarse", default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/20261031_130120/best", help="Path to a second teacher HeatmapRegressor checkpoint dir, used instead of --teacher-structural by the cell consistency term (HeatmapRegressor's teacher_coarse_weight), e.g. a teacher trained on a coarse grid. Its heatmaps are precomputed like --teacher-structural's. Works with --train-teacher too")
     parser.add_argument("--teacher-coarse", 
-                        default=None, # "/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/20261031_132413/best", 
+                        default=None,
+                        #default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/20261105_145616/best", # default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/20261031_132413/best", 
                         help="Path to a second teacher HeatmapRegressor checkpoint dir, used instead of --teacher-structural by the cell consistency term (HeatmapRegressor's teacher_coarse_weight), e.g. a teacher trained on a coarse grid. Its heatmaps are precomputed like --teacher-structural's. Works with --train-teacher too")
-    parser.add_argument("--teacher", 
-                        default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/20261031_164846/best", 
+    parser.add_argument("--teacher",
+                        #default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/final_student_20261105_215534/iter_3/20261105_221418/best",
+                        default=None,
+                        #default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/recipe_20261105_160106/grid_56/20261105_164825/best", 
+                        #default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/20261031_164846/best", 
                         help="Path to a third teacher HeatmapRegressor checkpoint dir, on the same grid as the model being trained: adds an MSE between the two heatmaps' road averages in each grid cell (like --teacher-coarse's term, but on the student's own grid), weighted by HeatmapRegressor's teacher_mse_weight. Its heatmaps are precomputed like --teacher-structural's. Works with --train-teacher too")
     parser.add_argument("--cache-global-tokens", type=str_to_bool, default=None, help="true/false (default: true, false with --train-teacher): with HeatmapRegressor's use_global_encoder_token, precompute the frozen global encoder's token for every train/val/test image to <global_encoder_checkpoint>/global_tokens[_masked]/<split>/ (already-saved ones are skipped) and load them instead of running the encoder every step. Cached tokens come from the unaugmented image")
     parser.add_argument("--train-teacher", action="store_true", help="Train a teacher HeatmapRegressor (for --teacher-structural in later runs) with TEACHER_CONFIG's options instead of HeatmapRegressor's defaults. Implies --use-heatmap-regressor and ignores --teacher-structural")
-    args = parser.parse_args()
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
 
     if args.train_teacher:
         args.use_heatmap_regressor = True
@@ -264,6 +289,14 @@ def main():
             )
 
     model, image_processor = build_model(args, args.history_len)
+    if args.init_from:
+        # e.g. a teacher with the same architecture (recipe_final_student.py)
+        state_dict = torch.load(Path(args.init_from) / "model.pt", map_location="cpu", weights_only=True)["state_dict"]
+        missing, unexpected = model.load_state_dict(state_dict, strict=False)
+        missing = [k for k in missing if not k.startswith("global_encoder.")]  # never saved in checkpoints
+        if missing or unexpected:
+            raise RuntimeError(f"--init-from {args.init_from} doesn't match the model: missing {missing}, unexpected {unexpected}")
+        print(f"initialized the model from {args.init_from}")
     model.to(device)
     # the cell consistency term uses --teacher-coarse when set, otherwise --teacher-structural
     coarse_uses_structural = getattr(model, "teacher_coarse_weight", 0) > 0 and not args.teacher_coarse
@@ -320,6 +353,13 @@ def main():
     if args.save_loaded_filenames:
         test_set.save_loaded_filenames(run_dir, "test")
     print(f"test_loss={test_loss:.4f} test_mae={test_mae:.4f}")
+    if args.use_heatmap_regressor:
+        # does the heatmap follow the image's structure? (proxies, see utils/structure_metrics.py)
+        structure = evaluate_structure(best_model, test_loader, device, image_processor.image_mean, image_processor.image_std,
+                                       out_path=run_dir / "structure_metrics_test.csv", paths=test_set.paths)
+        print(f"test_image_correlation={structure['image_correlation']:.4f} (n={structure['n_correlation']}) "
+              f"test_edge_alignment={structure['edge_alignment']:.4f} (n={structure['n_alignment']}) "
+              f"of {structure['n_images']} images, skipped: {structure['skipped']}")
 
     #if args.debug and args.test_only_path:
     #    visualize_temporal_attention(
