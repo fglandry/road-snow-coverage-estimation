@@ -95,7 +95,7 @@ class HeatmapRegressor(nn.Module):
                  use_swin_hierarchical=False,
                  use_windowed_vit=False,
                  window_radius=8,
-                 use_global_encoder_token=True,
+                 use_global_encoder_token=False,
                  load_global_encoder=False,
                  global_encoder_checkpoint="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20261026_182201_vit_backbone/best",
                  train_global_encoder=False,
@@ -104,7 +104,7 @@ class HeatmapRegressor(nn.Module):
                  pretrained_swin=False,
                  pretrained_swin_hierarchical=True,
                  fpn_channels=256,
-                 grid_size=224, 
+                 grid_size=56, 
                  transformer_d_model=256, 
                  transformer_heads=8, 
                  transformer_layers=4):
@@ -157,6 +157,9 @@ class HeatmapRegressor(nn.Module):
         # (h, w) of the last forward's logit grid, before upsampling (read by
         # utils/teacher_heatmaps.py when this model is a teacher)
         self.grid_shape = None
+        # set by train.py (--teacher-trust-tau): trust --teacher less on images
+        # where its road average misses the label; None weights all images equally
+        self.teacher_trust_tau = None
         self._warned_teacher_grid = False
         self.use_global_encoder_token = use_global_encoder_token
         self.global_encoder_checkpoint = global_encoder_checkpoint
@@ -382,7 +385,11 @@ class HeatmapRegressor(nn.Module):
                     self._warned_teacher_grid = True
                 # on the student's own grid: each cell is one student token
                 student, teacher, road = _pool_to_grid(heatmap, teacher_heatmap, segmentation, self.grid_shape)
-                loss = loss + self.teacher_mse_weight * _cell_loss(student, teacher, road)
+                sample_weight = None
+                if self.teacher_trust_tau is not None:
+                    teacher_preds = (teacher_heatmap * segmentation).sum(dim=(1, 2)) / segmentation.sum(dim=(1, 2)).clamp(min=1e-6)
+                    sample_weight = torch.exp(-(teacher_preds - labels).abs() / self.teacher_trust_tau)
+                loss = loss + self.teacher_mse_weight * _cell_loss(student, teacher, road, sample_weight)
         return loss, preds, heatmap
 
 
@@ -514,7 +521,7 @@ def _centered_loss(heatmap, teacher_heatmap, segmentation, labels, score_max, sq
     return error[valid].mean()
 
 
-def _cell_loss(student, teacher, road):
+def _cell_loss(student, teacher, road, sample_weight=None):
     """Squared error between the student's and the teacher's road-averaged
     snow level in each cell of the teacher's grid (from _pool_to_grid), each
     cell weighted by its road fraction, averaged over the batch. Unlike
@@ -525,9 +532,12 @@ def _cell_loss(student, teacher, road):
     keeps cells with a sliver of road (a noisy average over a few pixels)
     from counting as much as cells full of road, and makes the error the
     per-road-pixel mean, like the main MSE. Samples without road are skipped;
-    returns 0 (with a grad_fn) if none has road."""
+    returns 0 (with a grad_fn) if none has road. `sample_weight` (batch,)
+    optionally scales each sample's error."""
     road_total = road.sum(dim=(1, 2))
     error = ((student - teacher).pow(2) * road).sum(dim=(1, 2)) / road_total.clamp(min=1e-6)  # (batch,)
+    if sample_weight is not None:
+        error = error * sample_weight
     valid = road_total > 0
     if not valid.any():
         return student.sum() * 0
