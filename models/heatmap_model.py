@@ -104,7 +104,7 @@ class HeatmapRegressor(nn.Module):
                  pretrained_swin=False,
                  pretrained_swin_hierarchical=True,
                  fpn_channels=256,
-                 grid_size=56, 
+                 grid_size=224, 
                  transformer_d_model=256, 
                  transformer_heads=8, 
                  transformer_layers=4):
