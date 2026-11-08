@@ -80,15 +80,15 @@ def train_stage(grid, teacher_structural, teacher_coarse, stage_dir, extra_args,
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--start-grid", type=int, default=4, help="Coarsest grid size, e.g. 4")
-    parser.add_argument("--final-grid", type=int, default=56, help="Finest grid size, the last student's")
+    parser.add_argument("--start-grid", type=int, default=7, help="Coarsest grid size, e.g. 4")
+    parser.add_argument("--final-grid", type=int, default=224, help="Finest grid size, the last student's")
     train_defaults = build_train_parser().parse_args([])
     parser.add_argument("--teacher-structural", default=train_defaults.teacher_structural,
                         help="Structural teacher checkpoint dir, used by every stage (default: train.py's --teacher-structural default)")
     parser.add_argument("--coarse-teacher", default=train_defaults.teacher_coarse,
                         help="Existing checkpoint dir trained on --start-grid, used as the first coarse teacher instead of training one "
                              "(default: train.py's --teacher-coarse default; 'none' to train the --start-grid stage)")
-    parser.add_argument("--batch-sizes", type=parse_batch_sizes, default={4:8,8:4,16:4,32:4,56:1},
+    parser.add_argument("--batch-sizes", type=parse_batch_sizes, default={7:16,14:16,28:16,56:16,112:8,224:2}, # {4:8,8:4,16:4,32:4,56:1}
                         help="Per-grid batch sizes as grid:batch_size pairs, e.g. 4:16,8:8,56:2 (other grids: --batch-size or train.py's default)")
     parser.add_argument("--output-dir", default="checkpoints", help="The recipe writes to <output-dir>/recipe_<timestamp>/grid_<g>/")
     args, extra_args = parser.parse_known_args()
