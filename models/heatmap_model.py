@@ -96,7 +96,7 @@ class HeatmapRegressor(nn.Module):
                  use_windowed_vit=False,
                  window_radius=8,
                  use_global_encoder_token=True,
-                 oracle_global_token=True,
+                 oracle_global_token=False,
                  load_global_encoder=False,
                  global_encoder_checkpoint="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20261026_182201_vit_backbone/best",
                  train_global_encoder=False,
