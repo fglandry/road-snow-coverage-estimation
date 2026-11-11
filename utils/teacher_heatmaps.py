@@ -57,8 +57,9 @@ def precompute_teacher_heatmaps(teacher_path, dataset_dir, device, splits=("trai
         # one image is enough: the grid only depends on the (fixed) input size
         dataset = RoadSnowDataset(Path(dataset_dir) / splits[0], image_processor, history_len=0,
                                   mask_pixel_values_with_segmentation=mask_pixel_values_with_segmentation)
-        pixel_values, segmentation, *_ = collate_batch([dataset[0]])
-        teacher(pixel_values=pixel_values.to(device), segmentation=segmentation.to(device))
+        pixel_values, segmentation, _, _, _, labels, *_ = collate_batch([dataset[0]])
+        # labels: needed by oracle_global_token teachers
+        teacher(pixel_values=pixel_values.to(device), segmentation=segmentation.to(device), labels=labels.to(device))
         config_path.parent.mkdir(parents=True, exist_ok=True)
         config_path.write_text(json.dumps({"grid_shape": list(teacher.grid_shape)}, indent=2))
     print(f"  teacher logit grid: {teacher_grid_shape(teacher_path)}")
@@ -79,8 +80,9 @@ def precompute_teacher_heatmaps(teacher_path, dataset_dir, device, splits=("trai
         # shuffle=False: batch i holds dataset.paths[i * batch_size:(i + 1) * batch_size]
         loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers, collate_fn=collate_batch)
         start = 0
-        for pixel_values, segmentation, *_ in tqdm(loader, desc=f"teacher heatmaps ({split})", leave=False):
-            _, _, heatmap = teacher(pixel_values=pixel_values.to(device), segmentation=segmentation.to(device))
+        for pixel_values, segmentation, _, _, _, labels, *_ in tqdm(loader, desc=f"teacher heatmaps ({split})", leave=False):
+            _, _, heatmap = teacher(pixel_values=pixel_values.to(device), segmentation=segmentation.to(device),
+                                    labels=labels.to(device))
             for path, sample_heatmap in zip(dataset.paths[start:start + len(heatmap)], heatmap):
                 torch.save(sample_heatmap.half().cpu().clone(), teacher_heatmap_path(teacher_path, split, path))
             start += len(heatmap)

@@ -28,7 +28,9 @@ def visualize_heatmaps(model, test_set, device, out_dir,
     predicted snow-level heatmap. Uses a fixed 0-score_max color scale (rather
     than each image's own min/max) so colors are directly comparable across
     images, and overlays the segmentation mask's boundary on the heatmap so
-    it's clear which area was averaged into `preds`."""
+    it's clear which area was averaged into `preds`. A third panel shows the
+    same heatmap on its own min-max scale, so variations too small to see on
+    the fixed scale are visible."""
     out_dir = Path(out_dir) / "heatmaps"
     loader = DataLoader(test_set, batch_size=1, shuffle=False, num_workers=0, collate_fn=collate_batch)
 
@@ -42,13 +44,14 @@ def visualize_heatmaps(model, test_set, device, out_dir,
             # optional extras (e.g. cached global_token, see dataset.RoadSnowDataset)
             extra = {name: value.to(device) for name, value in extras[0].items()} if extras else {}
 
-            _, preds, heatmap = model(pixel_values=pixel_values, segmentation=segmentation, **extra)
+            # labels: needed by oracle_global_token models
+            _, preds, heatmap = model(pixel_values=pixel_values, segmentation=segmentation, labels=labels.to(device), **extra)
 
             image = _unnormalize(pixel_values[0], image_mean, image_std)
             mask = segmentation[0].cpu().numpy()
             heat = heatmap[0].cpu().numpy()
 
-            fig, axes = plt.subplots(1, 2, figsize=(10, 5))
+            fig, axes = plt.subplots(1, 3, figsize=(15, 5))
 
             axes[0].imshow(image)
             axes[0].set_title(f"sample {idx}  label={labels.item():.2f}")
@@ -60,6 +63,16 @@ def visualize_heatmaps(model, test_set, device, out_dir,
             axes[1].set_title(f"heatmap  preds={preds.item():.2f}")
             axes[1].axis("off")
             fig.colorbar(im, ax=axes[1], fraction=0.046, pad=0.04)
+
+            # same heatmap, own min-max scale (over the road when there is one)
+            road_heat = heat[mask > 0.5] if (mask > 0.5).any() else heat.ravel()
+            low, high = float(road_heat.min()), float(road_heat.max())
+            im = axes[2].imshow(heat, cmap="coolwarm", vmin=low, vmax=max(high, low + 1e-6))
+            if mask.max() > mask.min():
+                axes[2].contour(mask, levels=[0.5], colors="lime", linewidths=1)
+            axes[2].set_title(f"auto-scaled  road range={high - low:.3f}")
+            axes[2].axis("off")
+            fig.colorbar(im, ax=axes[2], fraction=0.046, pad=0.04)
 
             fig.tight_layout()
             out_path = out_dir / f"sample_{idx:04d}.png"

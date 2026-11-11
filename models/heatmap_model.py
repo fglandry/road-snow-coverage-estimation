@@ -95,7 +95,8 @@ class HeatmapRegressor(nn.Module):
                  use_swin_hierarchical=False,
                  use_windowed_vit=False,
                  window_radius=8,
-                 use_global_encoder_token=False,
+                 use_global_encoder_token=True,
+                 oracle_global_token=False,
                  load_global_encoder=False,
                  global_encoder_checkpoint="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20261026_182201_vit_backbone/best",
                  train_global_encoder=False,
@@ -162,6 +163,10 @@ class HeatmapRegressor(nn.Module):
         self.teacher_trust_tau = None
         self._warned_teacher_grid = False
         self.use_global_encoder_token = use_global_encoder_token
+        # oracle (upper-bound) setting: the conditioning token is an MLP of the
+        # ground-truth snow level instead of the global encoder's token, so
+        # forward always needs `labels`; the global encoder is never used
+        self.oracle_global_token = oracle_global_token
         self.global_encoder_checkpoint = global_encoder_checkpoint
         # VisionTransformer's shape-determining hyperparameters, kept as
         # attributes (like the others above) so save_checkpoint can persist
@@ -178,7 +183,7 @@ class HeatmapRegressor(nn.Module):
         # utils/global_tokens.py) leaves it unloaded to save memory; forward
         # then loads it on first use, only if called without a global_token
         self.global_encoder = None
-        if use_global_encoder_token and load_global_encoder:
+        if use_global_encoder_token and load_global_encoder and not oracle_global_token:
             self.global_encoder = load_global_encoder_model(global_encoder_checkpoint, "cpu")
 
         if self.use_encoder_decoder:
@@ -202,7 +207,11 @@ class HeatmapRegressor(nn.Module):
             num_heads=transformer_heads, num_layers=transformer_layers,
         )
         # use_global_encoder_token: global_token conditions the heatmap as a CLS token
-        cond_dim = global_encoder_hidden_size(global_encoder_checkpoint) if use_global_encoder_token else None
+        if oracle_global_token:
+            cond_dim = ORACLE_TOKEN_DIM
+            self.oracle_mlp = nn.Sequential(nn.Linear(1, 256), nn.GELU(), nn.Linear(256, cond_dim))
+        else:
+            cond_dim = global_encoder_hidden_size(global_encoder_checkpoint) if use_global_encoder_token else None
         if use_swin_transformer:
             # pretrained_swin: torchvision Swin-T stage-1 weights (see SwinTransformer);
             # not downloaded when load_checkpoint rebuilds the model (pretrained=False)
@@ -298,7 +307,11 @@ class HeatmapRegressor(nn.Module):
         else:
             model_input = pixel_values
 
-        if not self.use_global_encoder_token:
+        if self.oracle_global_token:
+            if labels is None:
+                raise ValueError("oracle_global_token: forward needs `labels` (the ground-truth snow level)")
+            global_token = self.oracle_mlp((labels / self.score_max).unsqueeze(-1).to(pixel_values.dtype))  # (batch, cond_dim)
+        elif not self.use_global_encoder_token:
             global_token = None
         elif global_token is None:  # not precomputed (see utils/global_tokens.py)
             if self.global_encoder is None:
@@ -391,6 +404,10 @@ class HeatmapRegressor(nn.Module):
                     sample_weight = torch.exp(-(teacher_preds - labels).abs() / self.teacher_trust_tau)
                 loss = loss + self.teacher_mse_weight * _cell_loss(student, teacher, road, sample_weight)
         return loss, preds, heatmap
+
+
+# size of oracle_global_token's conditioning token (that of a ViT-B global encoder's)
+ORACLE_TOKEN_DIM = 768
 
 
 def load_global_encoder_model(global_encoder_checkpoint, device):
@@ -598,7 +615,7 @@ def save_checkpoint(model, image_processor, path):
         "pretrained_swin_hierarchical": model.pretrained_swin_hierarchical,
         "use_global_encoder_token": model.use_global_encoder_token,
         "global_encoder_checkpoint": model.global_encoder_checkpoint,
-        "use_global_encoder_token": model.use_global_encoder_token,
+        "oracle_global_token": model.oracle_global_token,
         "global_encoder_checkpoint": model.global_encoder_checkpoint,
         "use_encoder_decoder": model.use_encoder_decoder,
         "grid_size": model.grid_size,
@@ -642,6 +659,7 @@ def load_checkpoint(path, device):
         pretrained_swin=checkpoint.get("pretrained_swin", False),
         pretrained_swin_hierarchical=checkpoint.get("pretrained_swin_hierarchical", False),
         use_global_encoder_token=checkpoint.get("use_global_encoder_token", False),
+        oracle_global_token=checkpoint.get("oracle_global_token", False),
         global_encoder_checkpoint=checkpoint.get("global_encoder_checkpoint"),
         use_encoder_decoder=checkpoint.get("use_encoder_decoder", False),
         grid_size=checkpoint.get("grid_size", 8),

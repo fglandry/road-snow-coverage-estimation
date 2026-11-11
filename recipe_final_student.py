@@ -89,7 +89,7 @@ def main():
                              "(later students always start from their teacher's)")
     parser.add_argument("--teacher-mse-decay", default=True,
                         help="In every iteration, decay teacher_mse_weight linearly from its configured value (1 by default) to 0 over the epochs (train.py's --teacher-mse-decay)")
-    parser.add_argument("--teacher-mse-floor", type=float, default=0.1,
+    parser.add_argument("--teacher-mse-floor", type=float, default=0.2,
                         help="With --teacher-mse-decay, the teacher_mse_weight reached at the last epoch instead of 0 (train.py's --teacher-mse-floor)")
     parser.add_argument("--teacher-mse-hold-cosine", type=float, default=None,
                         help="With --teacher-mse-decay: hold teacher_mse_weight for this fraction of the epochs (e.g. 0.25), then decay it "
