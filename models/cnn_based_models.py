@@ -71,14 +71,18 @@ class UNetDecoderBlock(nn.Module):
     """Upsamples the coarser input to the skip connection's resolution,
     concatenates it, then fuses with two 3x3 convs (classic U-Net block)."""
 
-    def __init__(self, in_channels, skip_channels, out_channels):
+    def __init__(self, in_channels, skip_channels, out_channels, upsample_mode="nearest"):
         super().__init__()
+        self.upsample_mode = upsample_mode
         self.conv1 = nn.Conv2d(in_channels + skip_channels, out_channels, kernel_size=3, padding=1)
         self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1)
         self.act = nn.ReLU(inplace=True)
 
     def forward(self, x, skip):
-        x = F.interpolate(x, size=skip.shape[-2:], mode="nearest")
+        if self.upsample_mode == "nearest":
+            x = F.interpolate(x, size=skip.shape[-2:], mode="nearest")
+        else:
+            x = F.interpolate(x, size=skip.shape[-2:], mode=self.upsample_mode, align_corners=False)
         x = torch.cat([x, skip], dim=1)
         x = self.act(self.conv1(x))
         x = self.act(self.conv2(x))
@@ -110,6 +114,54 @@ class UNetDecoder(nn.Module):
             x = block(x, skip)
         return x  # finest (stride-4) level only
 
+
+
+class ImageGuidedUpsampler(nn.Module):
+    """Learned upsampling of a coarse feature map (e.g. ExCEL's 14x14 at
+    stride 16) to the full input resolution, guided by the image: a small
+    CNN on the RGB input gives skip features at strides 8, 4, 2 and 1, and
+    U-Net blocks (bilinear upsample + concat skip + double conv) bring the
+    coarse features down to stride 1, where a 1x1 conv gives a residual logit.
+
+    forward returns bilinear_upsample(coarse_logits) + residual; the residual
+    head is zero-initialized, so before training the output is exactly the
+    plain bilinear upsampling of coarse_logits, and training only learns the
+    image-aligned detail (e.g. sharper snow/asphalt edges) on top of it."""
+
+    def __init__(self, in_channels, image_channels=3, skip_channels=(32, 32, 64, 128)):
+        super().__init__()
+        # skip_channels: at strides 1, 2, 4, 8 (finest first)
+        stages, previous = [], image_channels
+        for i, channels in enumerate(skip_channels):
+            stages.append(nn.Sequential(
+                nn.Conv2d(previous, channels, kernel_size=3, stride=1 if i == 0 else 2, padding=1),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(channels, channels, kernel_size=3, padding=1),
+                nn.ReLU(inplace=True),
+            ))
+            previous = channels
+        self.image_stages = nn.ModuleList(stages)
+        blocks, previous = [], in_channels
+        for channels in reversed(skip_channels):  # coarsest skip first
+            blocks.append(UNetDecoderBlock(previous, channels, channels, upsample_mode="bilinear"))
+            previous = channels
+        self.blocks = nn.ModuleList(blocks)
+        self.residual_head = nn.Conv2d(previous, 1, kernel_size=1)
+        nn.init.zeros_(self.residual_head.weight)
+        nn.init.zeros_(self.residual_head.bias)
+
+    def forward(self, coarse_features, coarse_logits, image):
+        """coarse_features: (b, in_channels, h, w); coarse_logits: (b, 1, h, w);
+        image: (b, image_channels, H, W). Returns (b, 1, H, W) logits."""
+        skips, x = [], image
+        for stage in self.image_stages:
+            x = stage(x)
+            skips.append(x)
+        x = coarse_features
+        for block, skip in zip(self.blocks, reversed(skips)):
+            x = block(x, skip)
+        base = F.interpolate(coarse_logits, size=image.shape[-2:], mode="bilinear", align_corners=False)
+        return base + self.residual_head(x)
 
 def _expand_stem_conv(conv):
     """Returns a new Conv2d with one extra input channel appended, copying the

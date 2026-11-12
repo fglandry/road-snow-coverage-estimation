@@ -275,9 +275,9 @@ def build_parser():
                         default=None,
                         help="Path to a second teacher HeatmapRegressor checkpoint dir, used instead of --teacher-structural by the cell consistency term (HeatmapRegressor's teacher_coarse_weight), e.g. a teacher trained on a coarse grid. Its heatmaps are precomputed like --teacher-structural's. Works with --train-teacher too")
     parser.add_argument("--teacher",
-                        default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/recipe_20261110_191623/grid_224/20261110_203700/best",
+                        #default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/recipe_20261110_191623/grid_224/20261110_203700/best",
                         #default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/recipe_20261108_163154/grid_224/20261108_175125/best",
-                        #default=None,
+                        default=None,
                         #default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/recipe_20261106_130727/grid_224/20261106_142900/best",
                         help="Path to a third teacher HeatmapRegressor checkpoint dir, on the same grid as the model being trained: adds an MSE between the two heatmaps' road averages in each grid cell (like --teacher-coarse's term, but on the student's own grid), weighted by HeatmapRegressor's teacher_mse_weight. Its heatmaps are precomputed like --teacher-structural's. Works with --train-teacher too")
     parser.add_argument("--cache-global-tokens", type=str_to_bool, default=None, help="true/false (default: true, false with --train-teacher): with HeatmapRegressor's use_global_encoder_token, precompute the frozen global encoder's token for every train/val/test image to <global_encoder_checkpoint>/global_tokens[_masked]/<split>/ (already-saved ones are skipped) and load them instead of running the encoder every step. Cached tokens come from the unaugmented image")
@@ -319,13 +319,14 @@ def main():
         # e.g. a teacher with the same architecture (recipe_final_student.py)
         state_dict = torch.load(Path(args.init_from) / "model.pt", map_location="cpu", weights_only=True)["state_dict"]
         missing, unexpected = model.load_state_dict(state_dict, strict=False)
-        missing = [k for k in missing if not k.startswith("global_encoder.")]  # never saved in checkpoints
+        missing = [k for k in missing if not k.startswith(("global_encoder.", "excel.encoder."))]  # never saved in checkpoints
         # an oracle_global_token student from a non-oracle checkpoint: its oracle MLP (and the
         # conditioning token's projection, if that checkpoint had none) start fresh
-        fresh = [k for k in missing if k.startswith(("oracle_mlp.", "patch_transformer.cond_"))]
+        # (as does the ExCEL upsampler, from a checkpoint trained without it)
+        fresh = [k for k in missing if k.startswith(("oracle_mlp.", "patch_transformer.cond_", "excel_cond_proj.", "excel_upsampler.", "excel_cam_calib."))]
         missing = [k for k in missing if k not in fresh]
         if fresh:
-            print(f"--init-from: {len(fresh)} oracle/conditioning parameters not in the checkpoint keep their fresh init")
+            print(f"--init-from: {len(fresh)} oracle/conditioning/upsampler parameters not in the checkpoint keep their fresh init")
         if missing or unexpected:
             raise RuntimeError(f"--init-from {args.init_from} doesn't match the model: missing {missing}, unexpected {unexpected}")
         print(f"initialized the model from {args.init_from}")
