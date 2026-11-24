@@ -39,6 +39,9 @@ from tqdm import tqdm
 from dataset import parse_camera_and_timestamp
 from models.firefly_model import FireflyConfigRGB, FireflyForSemanticSegmentationRGB
 
+from PIL import Image, ImageFile
+ImageFile.LOAD_TRUNCATED_IMAGES = True
+
 RAW_DATASET_DIR = Path(__file__).resolve().parent / "dataset" / "dataset"
 SEGMENTED_DIR = Path(__file__).resolve().parent / "dataset" / "segmented"
 STRATIFIED_DIR = Path(__file__).resolve().parent / "dataset" / "stratified"

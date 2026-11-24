@@ -41,6 +41,17 @@ def load_teacher(teacher_path, device):
     return teacher, image_processor
 
 
+def _all_heatmaps_saved(teacher_path, dataset_dir, splits):
+    if teacher_grid_shape(teacher_path) is None:
+        return False
+    for split in splits:
+        for path in (Path(dataset_dir) / split).iterdir():
+            if path.is_file() and path.suffix.lower() in (".jpeg", ".jpg", ".png") \
+                    and not teacher_heatmap_path(teacher_path, split, path).exists():
+                return False
+    return True
+
+
 @torch.no_grad()
 def precompute_teacher_heatmaps(teacher_path, dataset_dir, device, splits=("train", "val", "test"),
                                 batch_size=8, num_workers=4, mask_pixel_values_with_segmentation=False,
@@ -48,7 +59,14 @@ def precompute_teacher_heatmaps(teacher_path, dataset_dir, device, splits=("trai
     """Runs the teacher over every image of `splits` (without augmentation)
     and saves its heatmaps. Images that already have a saved heatmap are
     skipped unless `overwrite`, so re-running only fills in what's missing.
-    Also records the teacher's logit grid shape (see teacher_grid_shape)."""
+    Also records the teacher's logit grid shape (see teacher_grid_shape).
+
+    If every image already has a saved heatmap (and config.json exists), returns
+    without loading the teacher, so precomputed maps from elsewhere (e.g. ExCEL's
+    tools/snow_cam.py, a folder without model.pt) can be used as a teacher."""
+    if not overwrite and _all_heatmaps_saved(teacher_path, dataset_dir, splits):
+        print(f"All teacher heatmaps already saved under {teacher_path}; teacher not loaded")
+        return
     teacher, image_processor = load_teacher(teacher_path, device)
     print(f"Loaded teacher from {teacher_path}")
 

@@ -66,6 +66,10 @@ def build_model(args, history_len):
     grid_kwargs = {}
     if args.grid_size is not None:
         grid_kwargs["grid_size"] = args.grid_size
+    if args.global_encoder_checkpoint:
+        grid_kwargs["global_encoder_checkpoint"] = args.global_encoder_checkpoint
+    if args.teacher_structural_loss:
+        grid_kwargs["teacher_structural_loss"] = args.teacher_structural_loss
     if getattr(args, "init_from", None):
         # the backbone the --init-from checkpoint was saved with (same fallback as load_checkpoint)
         checkpoint = torch.load(Path(args.init_from) / "model.pt", map_location="cpu", weights_only=True)
@@ -282,6 +286,8 @@ def build_parser():
                         help="Path to a third teacher HeatmapRegressor checkpoint dir, on the same grid as the model being trained: adds an MSE between the two heatmaps' road averages in each grid cell (like --teacher-coarse's term, but on the student's own grid), weighted by HeatmapRegressor's teacher_mse_weight. Its heatmaps are precomputed like --teacher-structural's. Works with --train-teacher too")
     parser.add_argument("--cache-global-tokens", type=str_to_bool, default=None, help="true/false (default: true, false with --train-teacher): with HeatmapRegressor's use_global_encoder_token, precompute the frozen global encoder's token for every train/val/test image to <global_encoder_checkpoint>/global_tokens[_masked]/<split>/ (already-saved ones are skipped) and load them instead of running the encoder every step. Cached tokens come from the unaugmented image")
     parser.add_argument("--train-teacher", action="store_true", help="Train a teacher HeatmapRegressor (for --teacher-structural in later runs) with TEACHER_CONFIG's options instead of HeatmapRegressor's defaults. Implies --use-heatmap-regressor and ignores --teacher-structural")
+    parser.add_argument("--global-encoder-checkpoint", default=None, help="HeatmapRegressor's global encoder checkpoint dir (an --encoder-only run's best/); default: the model's own default")
+    parser.add_argument("--teacher-structural-loss", choices=["correlation", "centered_mse", "centered_l1"], default=None, help="HeatmapRegressor's teacher_structural_loss (default: the model's own default)")
     return parser
 
 
