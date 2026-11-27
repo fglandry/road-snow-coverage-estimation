@@ -70,6 +70,10 @@ def build_model(args, history_len):
         grid_kwargs["global_encoder_checkpoint"] = args.global_encoder_checkpoint
     if args.teacher_structural_loss:
         grid_kwargs["teacher_structural_loss"] = args.teacher_structural_loss
+    if args.spread_weight is not None:
+        grid_kwargs["spread_weight"] = args.spread_weight
+    if args.smooth_weight is not None:
+        grid_kwargs["smooth_weight"] = args.smooth_weight
     if getattr(args, "init_from", None):
         # the backbone the --init-from checkpoint was saved with (same fallback as load_checkpoint)
         checkpoint = torch.load(Path(args.init_from) / "model.pt", map_location="cpu", weights_only=True)
@@ -288,6 +292,8 @@ def build_parser():
     parser.add_argument("--train-teacher", action="store_true", help="Train a teacher HeatmapRegressor (for --teacher-structural in later runs) with TEACHER_CONFIG's options instead of HeatmapRegressor's defaults. Implies --use-heatmap-regressor and ignores --teacher-structural")
     parser.add_argument("--global-encoder-checkpoint", default=None, help="HeatmapRegressor's global encoder checkpoint dir (an --encoder-only run's best/); default: the model's own default")
     parser.add_argument("--teacher-structural-loss", choices=["correlation", "centered_mse", "centered_l1"], default=None, help="HeatmapRegressor's teacher_structural_loss (default: the model's own default)")
+    parser.add_argument("--spread-weight", type=float, default=None, help="HeatmapRegressor's spread_weight, the anti-flatness term (default: the model's own default, 0 for a student; TEACHER_CONFIG's 0.1 with --train-teacher)")
+    parser.add_argument("--smooth-weight", type=float, default=None, help="HeatmapRegressor's smooth_weight, the edge-aware smoothness term (default: the model's own default, 0 for a student; TEACHER_CONFIG's 0.2 with --train-teacher)")
     return parser
 
 
