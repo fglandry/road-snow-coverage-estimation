@@ -42,7 +42,7 @@ from models.firefly_model import FireflyConfigRGB, FireflyForSemanticSegmentatio
 RAW_DATASET_DIR = Path(__file__).resolve().parent / "dataset" / "dataset"
 SEGMENTED_DIR = Path(__file__).resolve().parent / "dataset" / "segmented"
 STRATIFIED_DIR = Path(__file__).resolve().parent / "dataset" / "stratified"
-DINOV3_REPO_DIR = Path(__file__).resolve().parent / "dinov3"
+DINOV3_REPO_DIR = Path(__file__).resolve().parent / "models" / "dinov3"
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 

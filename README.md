@@ -66,7 +66,7 @@ loader raises an error when one is missing. The default Firefly model needs a lo
 clone:
 
 ```bash
-git clone https://github.com/facebookresearch/dinov3.git
+git clone https://github.com/facebookresearch/dinov3.git models/dinov3
 python segmentation.py                       # Firefly (DINOv3), the default
 # or: python segmentation.py --model-type segformer   (no DINOv3 needed)
 ```

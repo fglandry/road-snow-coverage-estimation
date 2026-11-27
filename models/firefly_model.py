@@ -10,7 +10,7 @@ https://creativecommons.org/licenses/by-nc-sa/4.0/).
 The backbone itself (`torch.hub.load(repo_dir, model_name, source="local")`)
 requires a local clone of https://github.com/facebookresearch/dinov3 -- NOT
 vendored here, since it's a much larger codebase; clone it into this
-project's `dinov3/` directory (see README / segmentation.py --dinov3-repo-dir).
+project's `models/dinov3/` directory (see README / segmentation.py --dinov3-repo-dir).
 That repo carries Meta's own DINOv3 License (not a standard OSS license --
 see https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md),
 stacked on top of SegFly-Firefly's CC BY-NC-SA 4.0.
