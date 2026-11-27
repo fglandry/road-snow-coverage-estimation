@@ -110,9 +110,9 @@ class HeatmapRegressor(nn.Module):
                  score_max=10.0, 
                  mask_non_road_tokens=False,
                  spread_alpha=0.5,
-                 spread_weight=0.1, #0.1
+                 spread_weight=0.0, #0.1
                  smooth_gamma=1.0, # 5.0
-                 smooth_weight=0.2, # 0.2, # 0.2
+                 smooth_weight=0.0, # 0.2, # 0.2
                  teacher_structural_weight=1.0, # 1.0
                  teacher_structural_loss="centered_mse",
                  teacher_structural_loss_on_grid=True,
@@ -125,13 +125,13 @@ class HeatmapRegressor(nn.Module):
                  use_swin_hierarchical=False,
                  use_excel=False,
                  use_full_excel=False,  # heatmap = ExCEL's LVC-calibrated CAM (see the docstring); needs use_excel
-                 excel_img_size=448,  # input side for ExCEL (multiple of 16); None: the input's own size
+                 excel_img_size=448, #448,  # input side for ExCEL (multiple of 16); None: the input's own size
                  excel_input_mean=(0.5, 0.5, 0.5),  # pixel_values' normalization (the image processor's)
                  excel_input_std=(0.5, 0.5, 0.5),
                  excel_lvc_weight=1.0,  # use_full_excel: weight of the LVC head's auxiliary label loss
                  use_windowed_vit=False,
                  window_radius=8,
-                 use_global_encoder_token=False,
+                 use_global_encoder_token=True,
                  oracle_global_token=False,
                  load_global_encoder=False,
                  global_encoder_checkpoint="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20261026_182201_vit_backbone/best",
@@ -141,7 +141,7 @@ class HeatmapRegressor(nn.Module):
                  pretrained_swin=False,
                  pretrained_swin_hierarchical=True,
                  fpn_channels=256,
-                 grid_size=224, 
+                 grid_size=224, # 224
                  transformer_d_model=256, 
                  transformer_heads=8, 
                  transformer_layers=4):
