@@ -118,11 +118,14 @@ class HeatmapRegressor(nn.Module):
                  teacher_structural_loss_on_grid=True,
                  teacher_coarse_weight=1.0,
                  teacher_mse_weight=1.0,
-                 use_encoder_decoder=False,
+                 use_encoder_decoder=True,
+                 # use_encoder_decoder: output on the grid_size grid (avg-pooled from the decoder's
+                 # stride-4 grid, or learned-upsampled above it); False: the decoder's own grid
+                 encoder_decoder_use_grid_size=True,
                  use_unet_decoder=False,
                  use_vit_skip_connections=False,
                  use_swin_transformer=True,
-                 use_swin_hierarchical=False,
+                 use_swin_hierarchical=True,
                  use_excel=False,
                  use_full_excel=False,  # heatmap = ExCEL's LVC-calibrated CAM (see the docstring); needs use_excel
                  excel_img_size=448, #448,  # input side for ExCEL (multiple of 16); None: the input's own size
@@ -147,6 +150,8 @@ class HeatmapRegressor(nn.Module):
                  transformer_layers=4):
         super().__init__()
         self.use_encoder_decoder = use_encoder_decoder
+        self.encoder_decoder_use_grid_size = encoder_decoder_use_grid_size
+        self.encoder_upsampler = None
         self.use_excel = use_excel
         self.excel_img_size = excel_img_size
         self.excel_input_mean = tuple(excel_input_mean)
@@ -272,6 +277,10 @@ class HeatmapRegressor(nn.Module):
                 self.decoder = UNetDecoder(self.encoder.out_channels, decoder_channels=fpn_channels)
             else:
                 self.decoder = FPNDecoder(self.encoder.out_channels, fpn_channels=fpn_channels)
+            # the decoder stops at stride 4 (56x56 at 224): finer grids need learned upsampling,
+            # guided by image skips at strides 4, 2 and 1
+            if encoder_decoder_use_grid_size and grid_size > 224 // 4:
+                self.encoder_upsampler = ImageGuidedUpsampler(fpn_channels, image_channels=3, skip_channels=(32, 32, 64))
         self.head = nn.Conv2d(fpn_channels, 1, kernel_size=1)
 
         transformer_kwargs = dict(
@@ -416,7 +425,12 @@ class HeatmapRegressor(nn.Module):
             else:
                 features = self.encoder(model_input)
             decoded = self.decoder(features)
-            logits = self.head(decoded)
+            logits = self.head(decoded)  # (batch, 1, height/4, width/4)
+            if self.encoder_decoder_use_grid_size:
+                if self.encoder_upsampler is not None:  # grid_size > height/4
+                    logits = self.encoder_upsampler(decoded, logits, pixel_values)  # (batch, 1, height, width)
+                if logits.shape[-1] > self.grid_size:  # e.g. 56 -> 7, or 224 -> 112
+                    logits = F.adaptive_avg_pool2d(logits, self.grid_size)
         grid_logits = logits  # before upsampling, for _smoothness_loss
         self.grid_shape = tuple(grid_logits.shape[-2:])
         logits = F.interpolate(logits, size=(height, width), mode="bilinear", align_corners=False)
@@ -751,6 +765,7 @@ def save_checkpoint(model, image_processor, path):
         "oracle_global_token": model.oracle_global_token,
         "global_encoder_checkpoint": model.global_encoder_checkpoint,
         "use_encoder_decoder": model.use_encoder_decoder,
+        "encoder_decoder_use_grid_size": getattr(model, "encoder_decoder_use_grid_size", False),
         "use_excel": getattr(model, "use_excel", False),
         "excel_img_size": getattr(model, "excel_img_size", None),
         "excel_input_mean": getattr(model, "excel_input_mean", (0.5, 0.5, 0.5)),
@@ -802,6 +817,8 @@ def load_checkpoint(path, device):
         oracle_global_token=checkpoint.get("oracle_global_token", False),
         global_encoder_checkpoint=checkpoint.get("global_encoder_checkpoint"),
         use_encoder_decoder=checkpoint.get("use_encoder_decoder", False),
+        # False for checkpoints saved before this option existed (decoder's own 56x56 grid)
+        encoder_decoder_use_grid_size=checkpoint.get("encoder_decoder_use_grid_size", False),
         # False for checkpoints saved before this option existed
         use_excel=checkpoint.get("use_excel", False),
         excel_img_size=checkpoint.get("excel_img_size"),

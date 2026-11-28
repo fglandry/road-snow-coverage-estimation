@@ -440,11 +440,25 @@ $\mathcal{N}^{+}_b = \{(c,c')\in\mathcal{N} : c,c'\in\mathcal{R}^{+}_b\}$,
 \end{equation}
 
 
-\subsection{Results}
+\subsection{Results and Discussion}
 
-The proposed recursive self-distillation pipeline is evaluated against evaluation metrics in Table~\ref{tab:results}. The pipeline is compared against versions of the pipeline where later steps are removed, and against a baseline where the predictor is trained directly on target labels.
+The proposed recursive self-distillation pipeline is evaluated using the metrics
+described in Section~\ref{sec:evaluation_metrics} in Table~\ref{tab:results}. It is
+compared against versions of the pipeline where later steps are removed, and
+against baselines trained directly on the target labels.
 
-We observe that the student obtained after the full pipeline, $\mathcal{S}_{\mathrm{final}}$, obtains the best MAE and edge aligment scores, and the second-best correlation score. $\mathcal{S}_{224\times224}$ is the student obtained after the pipeline. without including the final step. $\mathcal{T}_{\mathrm{struct}}$ is the structural teacher used in the pipeline, a ViT ($28\times28$) trained with $\mathcal{L}_{\mathrm{struct}}$. We observe that it obtains lower MAE and structural metrics, as it hasn't been through self-distillation at all. A Swin Transformer trained similarly with with $\mathcal{L}_{\mathrm{struct}}$ at the input resolution performs badly across metrics. We also compare against a Swin transformer baseline that is is trained directly on target labels. Without global conditioning, the obtained MAE is significantly higher, showing that Swin has a challenge learning dense heatmaps on its own. When adding global conditioning, the correlation goes down by a considerable amount, indicating a loss of structure.
+The student obtained after the full pipeline, $\mathcal{S}_{\mathrm{final}}$,
+achieves the best MAE and edge alignment scores, and the second-best correlation.
+$\mathcal{S}_{224\times224}$, the student obtained without the final step, has a
+similar correlation but a higher MAE and lower edge alignment. The structural
+teacher $\mathcal{T}_{\mathrm{struct}}$, a $28\times28$ ViT trained with
+$\mathcal{L}_{\mathrm{struct}}$, obtains a higher MAE and much lower structural
+metrics, as it does not benefit from self-distillation. A Swin Transformer
+trained with $\mathcal{L}_{\mathrm{struct}}$ directly at the input resolution
+performs poorly across all metrics. Finally, a Swin Transformer trained directly
+on the target labels obtains a significantly higher MAE, showing that it struggles
+to learn dense maps on its own. Adding global conditioning lowers the MAE but
+reduces the correlation considerably, indicating a loss of spatial structure.
 
 
 \begin{table*}[t]
@@ -456,11 +470,18 @@ We observe that the student obtained after the full pipeline, $\mathcal{S}_{\mat
 \toprule
 Method & MAE (\%) $\downarrow$ & Correlation $\uparrow$ & Edge alignment $\uparrow$ \\
 \midrule
-\multicolumn{4}{l}{\textit{Training pipeline configurations}} \\
+\multicolumn{4}{l}{\textit{Training Pipeline \& Ablations}} \\
 $\mathcal{S}_{\mathrm{final}}$: Student obtained after full pipeline                  & \textbf{7.93} & 0.675          & \textbf{0.690} \\
 $\mathcal{S}_{224\times224}$: Student obtained after pipeline w/o final step            & 8.35          & \textbf{0.686} & 0.666 \\
-$\mathcal{T}_{\mathrm{struct}}$: ViT ($28\times28$) trained with $\mathcal{L}_{\mathrm{struct}}$ & 8.84          & 0.446          & 0.403 \\
-Swin Transformer ($224\times224$) trained with $\mathcal{L}_{\mathrm{struct}}$ & 13.34          & 0.378          & 0.381 \\
+$\mathcal{T}_{\mathrm{struct}}$: ViT {\tiny($28\times28$)} trained with $\mathcal{L}_{\mathrm{struct}}$ & 8.84          & 0.446          & 0.403 \\
+$\mathcal{T}_{\mathrm{struct}}$: Swin {\tiny ($224\times224$)} w/o patch merging trained with $\mathcal{L}_{\mathrm{struct}}$ & 13.34          & 0.378          & 0.381 \\
+\midrule
+\multicolumn{4}{l}{\textit{Architecture Ablations}} \\
+
+$\mathcal{S}_{\mathrm{final}}$ using ExCEL \cite{yang2025exploring} as $\mathcal{T}_{\mathrm{struct}}$                           & -         & -          & - \\
+
+$\mathcal{S}_{\mathrm{final}}$ using standard Swin + FPN for all students                           & -         & -          & - \\
+
 \midrule
 \multicolumn{4}{l}{\textit{Baselines}} \\
 % ($224\times224$)
@@ -473,67 +494,18 @@ Swin Transformer ($224\times224$)                           & 13.73         & 0.
 }
 \end{table*}
 
-%the metrics described in ~\ref{sec:evaluation_metrics}
-
-% \begin{table*}[t]
-% \centering
-% \caption{Comparison of pipeline configurations and other methods for the prediction of spatial snow cover distribution. Best results per column are shown in \textbf{bold}. $\downarrow$: lower is better; $\uparrow$: higher is better.}
-% \label{tab:ablation}
-% \small
-% \setlength{\tabcolsep}{5pt}
-% \begin{tabular}{lccc}
-% \toprule
-% \textbf{Configuration} & \textbf{MAE} $\downarrow$ & \textbf{Corr.} $\uparrow$ & \textbf{Edge align.} $\uparrow$ \\
-% \midrule
-% Full recursive self-distillation pipeline        & \textbf{0.79} & 0.67 & \textbf{0.69} \\
-% Remove final HD self-distillation step           & 0.84 & \textbf{0.69} & 0.67 \\
-% Structural teacher only (remove steps 3--5)      & 0.88 & 0.45 & 0.40 \\
-% \midrule
-% Swin Transformer baseline                        & 1.37 & 0.29 & 0.33 \\
-% ViT baseline (56x56)                        & 1.37 & 0.29 & 0.33 \\
-% \bottomrule
-% \end{tabular}
-% \end{table*}
-
-
-\subsection{Ablation Study}
-
-% We conducted an ablation study to assess the contribution of individual components within TrajFusionNet+ to the overall model performance. Table~\ref{tab:ablation_study} reports results for scenarios where specific modules were removed or altered.
-
-% Starting with the GAM branch, Scenario 1 removes the entire branch, which leads to a small but consistent reduction in performance across most metrics and datasets, showing the branch's importance. Scenario 2 replaces the TokenGT graph transformer with a baseline two-layer GCN, leading to a slight performance drop that shows the advantage of the transformer-based TokenGT for pedestrian-centric graph modeling. Scenario 3 involves replacing SegFormer, the semantic segmentation backbone in the GAM module, with the lighter-weight DeepLabV3 model \cite{chen2017rethinking}, resulting in a small decrease on PIE but little change on JAAD{\scriptsize all}.
-
-% For the VAM branch, Scenario 4 simplifies the module to a single VAN network, yielding a minor drop on PIE and a larger one on JAAD{\scriptsize all}, indicating the value of temporal modeling. Scenario 5 removes the overlay of observed and predicted bounding boxes from the scene images, causing a small decrease on PIE and a substantial drop on JAAD{\scriptsize all}, demonstrating the benefit of augmenting the visual input with trajectory information.
-
-% For the SAM branch, Scenario 6 removes the predicted trajectory tensor from the transformer input, producing a significant decrease on PIE but minimal change on JAAD{\scriptsize all}. Scenario 7 excludes vehicle speed from the input modalities, leading to a noticeable decrease in performance across metrics on the PIE dataset, and a small decrease on the JAAD{\scriptsize all} dataset.
-
-
-% \begin{table*}[t]
-%   \centering
-%   \caption{Ablation study where the proposed TrajFusionNet+ architecture is compared with various architectural modifications.}
-%   \resizebox{0.85\textwidth}{!}{%
-%   \begin{tabular}{cllcccccccccc}
-%     \toprule
-%     \multicolumn{2}{c}{\multirow{2}{*}{Scenario}} & \multirow{2}{*}{Branch} & \multicolumn{5}{c}{PIE} & \multicolumn{5}{c}{JAAD{\scriptsize all}} \\
-%     \cmidrule(lr){4-8} \cmidrule(lr){9-13}
-%     & & & Acc & AUC & F1 & P & R & Acc & AUC & F1 & P & R \\
-%     \toprule
-%     base & \makecell[l]{TrajFusionNet+ architecture} & \multicolumn{1}{c}{---} & 0.93 & 0.91 & 0.87 & 0.86 & 0.88 & 0.89 & 0.86 & 0.73 & 0.65 & 0.82 \\ \hline
-%     1 & \makecell[l]{Remove GAM branch} & GAM & 0.92 & 0.90 & 0.86 & 0.87 & 0.85 & 0.89 & 0.85 & 0.72 & 0.65 & 0.80 \\ \hline
-%     2 & \makecell[l]{Replace TokenGT TF with \\ GCN in GAM branch} & GAM & 0.92 & 0.91 & 0.86 & 0.83 & 0.89 & 0.89 & 0.85 & 0.72 & 0.65 & 0.80 \\ \hline
-%     3 & \makecell[l]{Replace SegFormer with \\ DeepLabV3 for semantic \\ segmentation} & GAM & 0.92 & 0.90 & 0.86 & 0.86 & 0.86 & 0.89 & 0.86 & 0.72 & 0.65 & 0.81 \\ \hline
-%     4 & \makecell[l]{Use a single VAN network \\ in VAM branch instead of \\ applying VANs sequentially } & VAM & 0.92 & 0.91 & 0.86 & 0.84 & 0.89 & 0.89 & 0.84 & 0.70 & 0.65 & 0.76 \\ \hline
-%     5 & \makecell[l]{Remove bounding boxes \\ from scene images} & VAM & 0.92 & 0.91 & 0.87 & 0.85 & 0.89 & 0.87 & 0.80 & 0.64 & 0.60 & 0.69 \\ \hline
-%     6 & \makecell[l]{Remove trajectory prediction \\ from SAM branch} & SAM & 0.91 & 0.89 & 0.84 & 0.83 & 0.85 & 0.89 & 0.86 & 0.72 & 0.64 & 0.81 \\ \hline
-%     7 & \makecell[l]{Remove vehicle speed \\ from input modalities} & SAM & 0.90 & 0.86 & 0.81 & 0.87 & 0.76 & 0.88 & 0.86 & 0.71 & 0.61 & 0.84 \\
-%     \bottomrule  
-%   \end{tabular}
-%   }
-%   \label{tab:ablation_study}
-% \end{table*}
+% \subsection{Ablation Study}
 
 \section*{Conclusion}
 
-% In this work, we introduced TrajFusionNet+, a novel model for pedestrian crossing intention prediction that extends our earlier TrajFusionNet architecture. The model integrates three branches: a Sequence Attention Module for pedestrian trajectory modeling; a Visual Attention Module that utilizes a visual representation of the pedestrian trajectories by overlaying observed and predicted bounding boxes onto scene images; and a new Graph Attention Module that uses a TokenGT graph transformer to capture the relational dependencies between pedestrians and traffic elements. TrajFusionNet+ achieves improved state-of-the-art performance on the PIE and JAAD datasets. Additionally, we proposed a new evaluation protocol for pedestrian crossing intention prediction, where models are trained jointly on the PIE and JAAD datasets and evaluated separately on each. This protocol showed an improved generalization capability of TrajFusionNet+ compared to existing state-of-the-art methods.
+We introduced a recursive self-distillation pipeline that estimates the spatial
+distribution of snow on roads from image-level coverage labels only. A
+structural teacher prevents spatial collapse in a globally conditioned student,
+coarse-to-fine self-distillation then raises the map resolution up to
+$224\times224$, and a final distillation step improves calibration. The
+resulting model achieves the best MAE among the evaluated configurations and
+baselines, while producing maps that closely follow the structure of the input
+image.
 
 \appendices
 

@@ -268,8 +268,8 @@ def build_parser():
     parser.add_argument("--init-from", default=None, help="HeatmapRegressor checkpoint dir to initialize the model's weights from before training (same architecture required; only the weights, not the optimizer)")
     parser.add_argument("--grid-size", type=int, default=None, help="HeatmapRegressor's logit grid size (default: the model's own default). Must divide 224 (and be 56 with the pretrained Swin backbone)")
     parser.add_argument("--teacher-structural",
-                        default=None, 
-                        #default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20261027_201109_teacher/best", #default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/20261031_164846/best",
+                        #default=None, 
+                        default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20261027_201109_teacher/best", #default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/20261031_164846/best",
                         help="Path to a teacher HeatmapRegressor checkpoint dir (e.g. checkpoints/DV_20261027_201109_teacher/best). When set, its heatmaps for every train/val/test image are precomputed to <teacher>/teacher_heatmaps/<split>/ (already-saved ones are skipped)")
     parser.add_argument("--teacher-coarse", 
                         default=None,
@@ -323,7 +323,7 @@ def main():
         # an oracle_global_token student from a non-oracle checkpoint: its oracle MLP (and the
         # conditioning token's projection, if that checkpoint had none) start fresh
         # (as does the ExCEL upsampler, from a checkpoint trained without it)
-        fresh = [k for k in missing if k.startswith(("oracle_mlp.", "patch_transformer.cond_", "excel_cond_proj.", "excel_upsampler.", "excel_cam_calib."))]
+        fresh = [k for k in missing if k.startswith(("oracle_mlp.", "patch_transformer.cond_", "excel_cond_proj.", "excel_upsampler.", "excel_cam_calib.", "encoder_upsampler."))]
         missing = [k for k in missing if k not in fresh]
         if fresh:
             print(f"--init-from: {len(fresh)} oracle/conditioning/upsampler parameters not in the checkpoint keep their fresh init")
