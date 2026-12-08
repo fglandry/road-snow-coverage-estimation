@@ -268,17 +268,13 @@ def build_parser():
     parser.add_argument("--init-from", default=None, help="HeatmapRegressor checkpoint dir to initialize the model's weights from before training (same architecture required; only the weights, not the optimizer)")
     parser.add_argument("--grid-size", type=int, default=None, help="HeatmapRegressor's logit grid size (default: the model's own default). Must divide 224 (and be 56 with the pretrained Swin backbone)")
     parser.add_argument("--teacher-structural",
-                        #default=None, 
-                        default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20261027_201109_teacher/best", #default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/20261031_164846/best",
+                        default=None,
                         help="Path to a teacher HeatmapRegressor checkpoint dir (e.g. checkpoints/DV_20261027_201109_teacher/best). When set, its heatmaps for every train/val/test image are precomputed to <teacher>/teacher_heatmaps/<split>/ (already-saved ones are skipped)")
     parser.add_argument("--teacher-coarse", 
                         default=None,
                         help="Path to a second teacher HeatmapRegressor checkpoint dir, used instead of --teacher-structural by the cell consistency term (HeatmapRegressor's teacher_coarse_weight), e.g. a teacher trained on a coarse grid. Its heatmaps are precomputed like --teacher-structural's. Works with --train-teacher too")
     parser.add_argument("--teacher",
-                        #default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/recipe_20261110_191623/grid_224/20261110_203700/best",
-                        #default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/recipe_20261108_163154/grid_224/20261108_175125/best",
                         default=None,
-                        #default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/recipe_20261106_130727/grid_224/20261106_142900/best",
                         help="Path to a third teacher HeatmapRegressor checkpoint dir, on the same grid as the model being trained: adds an MSE between the two heatmaps' road averages in each grid cell (like --teacher-coarse's term, but on the student's own grid), weighted by HeatmapRegressor's teacher_mse_weight. Its heatmaps are precomputed like --teacher-structural's. Works with --train-teacher too")
     parser.add_argument("--cache-global-tokens", type=str_to_bool, default=None, help="true/false (default: true, false with --train-teacher): with HeatmapRegressor's use_global_encoder_token, precompute the frozen global encoder's token for every train/val/test image to <global_encoder_checkpoint>/global_tokens[_masked]/<split>/ (already-saved ones are skipped) and load them instead of running the encoder every step. Cached tokens come from the unaugmented image")
     parser.add_argument("--train-teacher", action="store_true", help="Train a teacher HeatmapRegressor (for --teacher-structural in later runs) with TEACHER_CONFIG's options instead of HeatmapRegressor's defaults. Implies --use-heatmap-regressor and ignores --teacher-structural")

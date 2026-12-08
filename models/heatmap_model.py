@@ -110,7 +110,7 @@ class HeatmapRegressor(nn.Module):
                  score_max=10.0, 
                  mask_non_road_tokens=False,
                  spread_alpha=0.5,
-                 spread_weight=0.0, #0.1
+                 spread_weight=0.0, # 0.1
                  smooth_gamma=1.0, # 5.0
                  smooth_weight=0.0, # 0.2, # 0.2
                  teacher_structural_weight=1.0, # 1.0
@@ -118,14 +118,12 @@ class HeatmapRegressor(nn.Module):
                  teacher_structural_loss_on_grid=True,
                  teacher_coarse_weight=1.0,
                  teacher_mse_weight=1.0,
-                 use_encoder_decoder=True,
-                 # use_encoder_decoder: output on the grid_size grid (avg-pooled from the decoder's
-                 # stride-4 grid, or learned-upsampled above it); False: the decoder's own grid
-                 encoder_decoder_use_grid_size=True,
+                 use_encoder_decoder=False, # use_encoder_decoder: output on the grid_size grid (avg-pooled from the decoder's stride-4 grid, or learned-upsampled above it); False: the decoder's own grid
+                 encoder_decoder_use_grid_size=False,
                  use_unet_decoder=False,
                  use_vit_skip_connections=False,
                  use_swin_transformer=True,
-                 use_swin_hierarchical=True,
+                 use_swin_hierarchical=False,
                  use_excel=False,
                  use_full_excel=False,  # heatmap = ExCEL's LVC-calibrated CAM (see the docstring); needs use_excel
                  excel_img_size=448, #448,  # input side for ExCEL (multiple of 16); None: the input's own size
