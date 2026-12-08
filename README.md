@@ -95,7 +95,7 @@ This runs every stage in order, each one feeding the next:
 - When each training run ends, its best checkpoint is evaluated on the test split
   automatically.
 
-## 3. Testing the distilled model from pretrained weights
+## 3. Testing the distilled model (or loading from pretrained weights)
 
 Point `--test-only-path` at the final student's checkpoint folder (it contains `model.pt`
 and `preprocessor_config.json`). After a pipeline run, its path is the `final_student`
