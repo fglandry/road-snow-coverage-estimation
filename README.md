@@ -1,18 +1,14 @@
-# road-snow-coverage-estimation
+# Weakly Supervised Recursive Self-Distillation for Dense Spatial Estimation of Road Snow Coverage
 
-Estimates how much snow covers the road in road-camera images. The heatmap model
-([models/heatmap_model.py](models/heatmap_model.py)) predicts a per-pixel snow-level map (0–10). Its score
-for an image is the average of that map over the segmented road area.
+Knowing where snow lies on the road, and not only how much, is useful for autonomous vehicle perception and motion planning, and for planning road maintenance. Dense snow annotations are costly and noisy, and existing datasets only label each image with its overall snow coverage.
 
-By default the heatmap model uses a vision transformer, `PatchTokenTransformer`:
-- it splits the 224×224 input into a 56×56 grid of 4×4-pixel patch tokens
-- a 4-layer transformer encoder (d_model 256, 8 heads) processes the tokens
-- **tokens outside the road mask are left out of attention (`mask_non_road_tokens=True`,
-  the default), so road tokens only attend to other road tokens**
-- the transformer is trained from scratch
-- each layer's output is combined by a learned per-pixel gate (`ViTLayerFusion`) and
-  projected to one snow logit per patch
-- the patch logits are upsampled to the full image size
+This repository learns **dense road snow coverage maps from image-level labels only**, with a recursive self-distillation pipeline in three stages:
+
+1. **Structural teacher**: learns how snow is spatially distributed on the road.
+2. **Coarse-to-fine self-distillation**: raises the map resolution step by step
+   (7×7 → 224×224) while keeping the spatial structure.
+3. **Final distillation**: improves the calibration of the final student.
+
 
 ## Requirements
 
@@ -75,34 +71,50 @@ Images that are already segmented are skipped, so the script can be stopped and 
 Add `--stratified-only` to segment only the labeled images. History frames also need masks,
 so leave that flag off for a full run.
 
-## 2. Train the heatmap model
+## 2. Running the pipeline end-to-end
+
+```bash
+python recipe_pipeline.py
+```
+
+This runs every stage in order, each one feeding the next:
+
+1. Global regressor (single-frame ViT), used to condition the students
+2. Structural teacher
+3. Coarse-to-fine students (`recipe_coarse_to_fine.py`)
+4. Final student (`recipe_final_student.py`)
+
+- To skip a stage, give an existing checkpoint with `--global-regressor`,
+  `--teacher-structural` or `--c2f-student` (or set it as that argument's default in
+  `recipe_pipeline.py`).
+- `--epochs N` sets the number of epochs for every stage. Other arguments are passed on to
+  every `train.py` run. Stage-specific ones go in `--global-args`, `--teacher-args`,
+  `--c2f-args` or `--final-args`, e.g. `--final-args "--teacher-mse-floor 0.1"`.
+- Everything is saved under `checkpoints/pipeline_<YYYYmmdd_HHMMSS>/`. `pipeline.json` lists
+  each stage's checkpoint and is updated after every stage.
+- When each training run ends, its best checkpoint is evaluated on the test split
+  automatically.
+
+## 3. Testing the distilled model from pretrained weights
+
+Point `--test-only-path` at the final student's checkpoint folder (it contains `model.pt`
+and `preprocessor_config.json`). After a pipeline run, its path is the `final_student`
+entry of `pipeline.json`:
 
 ```bash
 python train.py --use-heatmap-regressor \
-                --epochs 100 --batch-size 2 --lr 5e-5 --augment
+                --test-only-path checkpoints/pipeline_<YYYYmmdd_HHMMSS>/final_student_<YYYYmmdd_HHMMSS>/iter_1/<YYYYmmdd_HHMMSS>/best
 ```
 
-- By default the model gets plain RGB. Set `use_segmentation_channel=True` in
-  `HeatmapRegressor` (`models/heatmap_model.py`) to also feed the road mask as a 4th input
-  channel, or add `--mask-pixel-values-with-segmentation` to set the pixels outside the road
-  to zero.
-- Model options are constructor parameters of `HeatmapRegressor`, not command-line flags.
-- Checkpoints go to `checkpoints/<YYYYmmdd_HHMMSS>/best/`. Add `--save-every-epoch` to also
-  keep one checkpoint per epoch.
-- When training ends, the best checkpoint is evaluated on the test split automatically.
+This evaluates the model on `dataset/stratified/test` and prints:
 
-## 3. Test the heatmap model from pretrained weights
+- `test_loss` (MSE) and `test_mae` against the image-level labels
+- the structural metrics: image correlation, edge alignment and normalized spread
+  (`test_amplitude`), also saved per image to `<checkpoint>/structure_metrics_test.csv`
 
-Point `--test-only-path` at a checkpoint folder that contains `model.pt` and
-`preprocessor_config.json`:
+Add `--debug` to also save, for every test image, the image next to its predicted coverage
+map (0–100%) to `<checkpoint>/heatmaps/`.
 
-```bash
-python train.py --use-heatmap-regressor \
-                --test-only-path checkpoints/20260919_100645/best
-```
-
-This prints `test_loss` (MSE) and `test_mae` on `dataset/stratified/test`. Add `--debug` to
-also save heatmap visualizations to `<checkpoint>/heatmaps/`.
-
-The model options (input channels, transformer type, etc.) are stored in the checkpoint, so
-the model is rebuilt the way it was trained.
+The model options (backbone, grid size, global regressor, etc.) are stored in the
+checkpoint, so the model is rebuilt the way it was trained. The global regressor it was
+trained with must still be at the path saved in the checkpoint.

@@ -44,6 +44,8 @@ ImageFile.LOAD_TRUNCATED_IMAGES = True
 # keep its heatmap spatially rich, with no global token (it would flatten the
 # map) and no teacher term of its own
 TEACHER_CONFIG = dict(
+    use_swin_transformer=False,  # 4-layer ViT (transformer_layers) on a 28x28 grid, like that teacher
+    grid_size=28,
     spread_weight=0.1, # 0.1
     smooth_weight=0.2, # 0.2
     smooth_gamma=1.0,
@@ -66,6 +68,8 @@ def build_model(args, history_len):
     grid_kwargs = {}
     if args.grid_size is not None:
         grid_kwargs["grid_size"] = args.grid_size
+    if getattr(args, "global_encoder_checkpoint", None):
+        grid_kwargs["global_encoder_checkpoint"] = args.global_encoder_checkpoint
     if getattr(args, "init_from", None):
         # the backbone the --init-from checkpoint was saved with (same fallback as load_checkpoint)
         checkpoint = torch.load(Path(args.init_from) / "model.pt", map_location="cpu", weights_only=True)
@@ -267,6 +271,7 @@ def build_parser():
     parser.add_argument("--teacher-trust-tau", type=float, default=None, help="Trust --teacher less on images where it's wrong: scales each image's teacher_mse term by exp(-|teacher road average - label| / tau), tau in snow-level units (e.g. 2). Default: all images weighted equally")
     parser.add_argument("--init-from", default=None, help="HeatmapRegressor checkpoint dir to initialize the model's weights from before training (same architecture required; only the weights, not the optimizer)")
     parser.add_argument("--grid-size", type=int, default=None, help="HeatmapRegressor's logit grid size (default: the model's own default). Must divide 224 (and be 56 with the pretrained Swin backbone)")
+    parser.add_argument("--global-encoder-checkpoint", default=None, help="HeatmapRegressor's frozen global predictor checkpoint dir, used for its global conditioning token (default: HeatmapRegressor's own global_encoder_checkpoint default)")
     parser.add_argument("--teacher-structural",
                         default=None, 
                         #default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20261027_201109_teacher/best", #default="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/20261031_164846/best",
