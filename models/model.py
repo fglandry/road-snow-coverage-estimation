@@ -63,14 +63,14 @@ class SnowCoverageRegressor(nn.Module):
     """
 
     def __init__(self, backbone_name, history_len, num_heads=8, num_layers=2,
-                 pretrained_backbone="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260829_130505/best",
+                 pretrained_backbone=None, # "/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260829_130505/best",
                  use_segmentation_channel=False,
-                 pretrained_segmentation_backbone="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260905_134326_segmented/best",
+                 pretrained_segmentation_backbone=None, # "/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260905_134326_segmented/best",
                  dropout=0.0,
                  use_patch_regressor=False, patch_regressor_backbone="facebook/convnext-tiny-224", patch_size=16, patch_regressor_weight=0.3, patch_coverage_threshold=0.99, max_patches_per_image=96, patch_regressor_batch_size=16,
                  patch_regressor_only=False,
                  pretrained_patch_regressor=None,  # e.g. /home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260910_184802_16px_patch/best
-                 pretrained_model="/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260911_101253_seq_base/best",
+                 pretrained_model=None, # "/home/francois/MASTER/road-snow-coverage-estimation/checkpoints/DV_20260911_101253_seq_base/best",
                  patch_size_2=None, pretrained_patch_regressor_2=None,
                  add_segmentation_to_sequence=False,
                  add_segmentation_history_to_sequence=False,

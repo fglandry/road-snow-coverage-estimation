@@ -53,13 +53,15 @@ def checkpoint_grid_size(checkpoint_dir):
 
 
 def train_student(teacher, grid_size, run_dir, extra_args, init_from_teacher=False, teacher_mse_decay=False,
-                  teacher_mse_floor=0.0, teacher_mse_hold_cosine=None, teacher_trust_tau=None):
+                  teacher_mse_floor=0.0, teacher_mse_hold_cosine=None, teacher_trust_tau=None, batch_size=None):
     """One train.py run distilling `teacher` (with `init_from_teacher`,
     starting from its weights); returns the student's best checkpoint dir."""
     command = [sys.executable, str(TRAIN_SCRIPT), "--use-heatmap-regressor", "--grid-size", str(grid_size),
                "--output-dir", str(run_dir), *extra_args,
                # after extra_args, so they win (argparse keeps the last value)
                "--teacher", str(teacher), "--teacher-structural", "", "--teacher-coarse", ""]
+    if batch_size is not None:
+        command += ["--batch-size", str(batch_size)]
     if init_from_teacher:
         command += ["--init-from", str(teacher)]
     if teacher_mse_decay:
@@ -97,6 +99,8 @@ def main():
     parser.add_argument("--teacher-trust-tau", type=float, default=1,
                         help="Trust the teacher less on images where it's wrong: scales each image's teacher term by "
                              "exp(-|teacher road average - label| / tau), tau in snow-level units, e.g. 2 (default: all images weighted equally)")
+    parser.add_argument("--batch-size", type=int, default=2,
+                        help="Batch size of every student's train.py run (default 2, the batch size used at 224x224); overrides any --batch-size passed on to train.py")
     parser.add_argument("--output-dir", default="checkpoints", help="Writes to <output-dir>/final_student_<timestamp>/iter_<i>/")
     args, extra_args = parser.parse_known_args()
     if not args.teacher:
@@ -117,13 +121,13 @@ def main():
         init_from_teacher = iteration > 1 or not args.first_student_trained_from_scratch
         student = train_student(teacher, grid_size, out_dir / f"iter_{iteration}", extra_args, init_from_teacher,
                                 args.teacher_mse_decay, args.teacher_mse_floor, args.teacher_mse_hold_cosine,
-                                args.teacher_trust_tau)
+                                args.teacher_trust_tau, args.batch_size)
         students.append({"iteration": iteration, "teacher": str(teacher), "checkpoint": str(student),
                          "initialized_from_teacher": init_from_teacher})
         # saved after every iteration, so a crash keeps what's done
         (out_dir / "recipe.json").write_text(json.dumps(
             {"first_teacher": args.teacher, "grid_size": grid_size, "teacher_mse_decay": args.teacher_mse_decay, "teacher_mse_floor": args.teacher_mse_floor,
-             "teacher_mse_hold_cosine": args.teacher_mse_hold_cosine, "teacher_trust_tau": args.teacher_trust_tau, "train_args": extra_args, "students": students}, indent=2))
+             "teacher_mse_hold_cosine": args.teacher_mse_hold_cosine, "teacher_trust_tau": args.teacher_trust_tau, "batch_size": args.batch_size, "train_args": extra_args, "students": students}, indent=2))
         teacher = student
 
     print(f"\nrecipe done; final student: {teacher} (summary: {out_dir / 'recipe.json'})")
