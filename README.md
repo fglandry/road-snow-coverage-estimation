@@ -46,7 +46,7 @@ mkdir -p dataset/stratified
 unzip dataset/snow-coverage-dataset.zip -d dataset/stratified
 ```
 
-**b. Raw frames. (OPTIONAL)** Download every frame for the labeled cameras from the
+**b. Raw frames. (OPTIONAL)** Download every raw frame from the dataset, including non annotated ones, from the
 `road-cameras-dataset` S3 bucket into `dataset/dataset/`. You need AWS credentials, set up
 with `aws configure` or passed with `--profile`. The script gets the camera list from
 `dataset/annotated/`:
