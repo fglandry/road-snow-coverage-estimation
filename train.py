@@ -8,6 +8,7 @@ swapped in later without touching the training loop.
 """
 
 import argparse
+import json
 import math
 from datetime import datetime
 from pathlib import Path
@@ -278,7 +279,7 @@ def build_parser():
     parser.add_argument("--teacher-coarse", 
                         default=None,
                         help="Path to a second teacher HeatmapRegressor checkpoint dir, used instead of --teacher-structural by the cell consistency term (HeatmapRegressor's teacher_coarse_weight), e.g. a teacher trained on a coarse grid. Its heatmaps are precomputed like --teacher-structural's. Works with --train-teacher too")
-    parser.add_argument("--teacher",
+    parser.add_argument("--teacher",        
                         default=None,
                         help="Path to a third teacher HeatmapRegressor checkpoint dir, on the same grid as the model being trained: adds an MSE between the two heatmaps' road averages in each grid cell (like --teacher-coarse's term, but on the student's own grid), weighted by HeatmapRegressor's teacher_mse_weight. Its heatmaps are precomputed like --teacher-structural's. Works with --train-teacher too")
     parser.add_argument("--cache-global-tokens", type=str_to_bool, default=None, help="true/false (default: true, false with --train-teacher): with HeatmapRegressor's use_global_encoder_token, precompute the frozen global encoder's token for every train/val/test image to <global_encoder_checkpoint>/global_tokens[_masked]/<split>/ (already-saved ones are skipped) and load them instead of running the encoder every step. Cached tokens come from the unaugmented image")
@@ -402,6 +403,15 @@ def main():
               f"test_weighted_correlation={structure['weighted_correlation']:.4f} "
               f"test_weighted_alignment={structure['weighted_alignment']:.4f} "
               f"of {structure['n_images']} images, skipped: {structure['skipped']}")
+
+    # next to the run's best/ (or in the --test-only-path checkpoint): one file per trained component
+    results = {"checkpoint": str(run_dir / "best") if not args.test_only_path else str(run_dir),
+               "test_loss": test_loss, "test_mae": test_mae}
+    if args.use_heatmap_regressor:
+        results["structure"] = structure
+    (run_dir / "test_results.json").write_text(json.dumps(
+        results, indent=2, default=lambda value: value.item() if hasattr(value, "item") else str(value)))
+    print(f"test results saved to {run_dir / 'test_results.json'}")
 
     #if args.debug and args.test_only_path:
     #    visualize_temporal_attention(

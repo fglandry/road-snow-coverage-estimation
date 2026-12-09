@@ -85,7 +85,11 @@ def main():
     parser.add_argument("--teacher-args", default="", help="Extra train.py arguments for stage 2, as one quoted string")
     parser.add_argument("--c2f-args", default="", help="Extra recipe_coarse_to_fine.py arguments for stage 3, as one quoted string")
     parser.add_argument("--final-args", default="", help="Extra recipe_final_student.py arguments for stage 4, as one quoted string")
+<<<<<<< HEAD
+    parser.add_argument("--epochs", type=int, default=30,
+=======
     parser.add_argument("--epochs", type=int, default=1,
+>>>>>>> main
                         help="If set, every train.py run of every stage uses this many epochs (overrides any --epochs in the other arguments)")
     parser.add_argument("--output-dir", default="checkpoints", help="Writes to <output-dir>/pipeline_<timestamp>/")
     args, common = parser.parse_known_args()
