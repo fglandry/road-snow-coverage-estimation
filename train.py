@@ -8,6 +8,7 @@ swapped in later without touching the training loop.
 """
 
 import argparse
+import json
 import math
 from datetime import datetime
 from pathlib import Path
@@ -406,6 +407,15 @@ def main():
               f"test_weighted_correlation={structure['weighted_correlation']:.4f} "
               f"test_weighted_alignment={structure['weighted_alignment']:.4f} "
               f"of {structure['n_images']} images, skipped: {structure['skipped']}")
+
+    # next to the run's best/ (or in the --test-only-path checkpoint): one file per trained component
+    results = {"checkpoint": str(run_dir / "best") if not args.test_only_path else str(run_dir),
+               "test_loss": test_loss, "test_mae": test_mae}
+    if args.use_heatmap_regressor:
+        results["structure"] = structure
+    (run_dir / "test_results.json").write_text(json.dumps(
+        results, indent=2, default=lambda value: value.item() if hasattr(value, "item") else str(value)))
+    print(f"test results saved to {run_dir / 'test_results.json'}")
 
     #if args.debug and args.test_only_path:
     #    visualize_temporal_attention(

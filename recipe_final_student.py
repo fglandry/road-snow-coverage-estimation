@@ -33,7 +33,7 @@ from pathlib import Path
 
 import torch
 
-from train import build_parser as build_train_parser
+from train import build_parser as build_train_parser, str_to_bool
 from utils.teacher_heatmaps import teacher_grid_shape
 
 TRAIN_SCRIPT = Path(__file__).resolve().parent / "train.py"
@@ -89,7 +89,7 @@ def main():
     parser.add_argument("--first_student_trained_from_scratch", default=False,
                         help="Train the first student from HeatmapRegressor's usual initialization instead of the first teacher's weights "
                              "(later students always start from their teacher's)")
-    parser.add_argument("--teacher-mse-decay", default=True,
+    parser.add_argument("--teacher-mse-decay", type=str_to_bool, default=True,
                         help="In every iteration, decay teacher_mse_weight linearly from its configured value (1 by default) to 0 over the epochs (train.py's --teacher-mse-decay)")
     parser.add_argument("--teacher-mse-floor", type=float, default=0.1,
                         help="With --teacher-mse-decay, the teacher_mse_weight reached at the last epoch instead of 0 (train.py's --teacher-mse-floor)")
