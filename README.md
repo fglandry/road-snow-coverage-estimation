@@ -29,10 +29,11 @@ dataset/
 │   ├── train/  <label>_cam_<id>_<timestamp>.jpeg
 │   ├── val/
 │   └── test/
-├── dataset/               # every raw frame, one folder per camera (history frames)
-│   └── cam_<id>/cam_<id>_<timestamp>.jpeg
-└── segmented/             # road masks, one folder per camera
-    └── cam_<id>/cam_<id>_<timestamp>.png
+├── segmented/             # road masks, one folder per camera
+│   └── cam_<id>/cam_<id>_<timestamp>.png
+└── dataset/               # (OPTIONAL) every raw frame, one folder per camera (history frames)
+    └── cam_<id>/cam_<id>_<timestamp>.jpeg
+
 ```
 
 The leading number in each labeled filename (for example `3_cam_600014-0-0--1_1642946415.jpeg`)
@@ -45,10 +46,7 @@ mkdir -p dataset/stratified
 unzip dataset/snow-coverage-dataset.zip -d dataset/stratified
 ```
 
-To build new splits from a flat folder of labeled images instead (70/15/15, stratified by
-label), see [utils/divide_dataset.py](utils/divide_dataset.py).
-
-**b. Raw frames.** Download every frame for the labeled cameras from the
+**b. Raw frames. (OPTIONAL) ** Download every frame for the labeled cameras from the
 `road-cameras-dataset` S3 bucket into `dataset/dataset/`. You need AWS credentials, set up
 with `aws configure` or passed with `--profile`. The script gets the camera list from
 `dataset/annotated/`:
@@ -68,8 +66,7 @@ python segmentation.py                       # Firefly (DINOv3), the default
 ```
 
 Images that are already segmented are skipped, so the script can be stopped and run again.
-Add `--stratified-only` to segment only the labeled images. History frames also need masks,
-so leave that flag off for a full run.
+Add `--stratified-only` to segment only the labeled images.
 
 ## 2. Running the pipeline end-to-end
 
@@ -116,5 +113,4 @@ Add `--debug` to also save, for every test image, the image next to its predicte
 map (0–100%) to `<checkpoint>/heatmaps/`.
 
 The model options (backbone, grid size, global regressor, etc.) are stored in the
-checkpoint, so the model is rebuilt the way it was trained. The global regressor it was
-trained with must still be at the path saved in the checkpoint.
+checkpoint, so the model is rebuilt the way it was trained.
