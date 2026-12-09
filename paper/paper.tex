@@ -29,6 +29,7 @@
 \usepackage{enumitem}
 
 \usepackage{amssymb}
+\usepackage{pifont}
 
 \newcommand{\plainfootnote}[1]{%
   \begingroup
@@ -41,7 +42,9 @@
 
 \begin{document}
 
-\title{Recursive Self-Distillation for Road Snow Coverage Mapping: From Image-Level Labels to Dense Spatial Distribution Estimation}
+\title{Weakly Supervised Recursive Self-Distillation for Dense Spatial Estimation of Road Snow Coverage}
+
+%\title{Recursive Self-Distillation for Road Snow Coverage Mapping: From Image-Level Labels to Dense Spatial Distribution Estimation}
 
 \author{François Landry and Ibrahim Khalil Toure \\
 University of Ottawa\\
@@ -60,59 +63,103 @@ University of Ottawa\\
 
 \begin{abstract}
 
-%The pedestrian crossing intention task involves predicting whether pedestrians are likely to cross the road from the point of view of an autonomous vehicle. We introduce TrajFusionNet+, a novel transformer-based model for pedestrian crossing intention prediction. TrajFusionNet+ combines sequential and visual representations of pedestrian trajectory with a graph-based representation of the scene context in order to predict pedestrian crossing intention. The proposed architecture builds upon our previous model, TrajFusionNet, and comprises three branches: a Sequence Attention Module (SAM), which processes a sequential representation of past and predicted pedestrian trajectories; a Visual Attention Module (VAM), which utilizes a visual representation of the pedestrian trajectories by overlaying observed and predicted bounding boxes onto scene images; and a Graph Attention Module (GAM), which extracts pedestrian-centric graphs from segmented scene images and captures the relational dependencies between pedestrians and traffic elements. TrajFusionNet+ achieves improved state-of-the-art performance on the two most widely used pedestrian crossing intention datasets, PIE and JAAD. Furthermore, we introduce a new evaluation protocol in which models are trained jointly on the PIE and JAAD datasets but evaluated separately on each. Under this setting, TrajFusionNet+ demonstrates superior generalization compared to existing approaches\footnote{The source code is publicly available at: \url{https://github.com/fglandry/TrajFusionNetPlus}}.
+Estimating the spatial distribution of snow on road surfaces is important for autonomous driving in winter conditions and effective road maintenance. However, dense annotations are costly to obtain or prone to noise, while existing datasets provide only image-level snow coverage labels. We propose a recursive
+self-distillation pipeline that learns dense road snow coverage maps from image-level
+labels. The pipeline consists of three main stages: (1) training a structural teacher to capture the spatial distribution of snow coverage, (2) coarse-to-fine self-distillation to progressively increase map resolution while preserving spatial structure, and (3) a final distillation stage to improve the calibration of the resulting student model. On images from roadside surveillance cameras, the proposed
+pipeline reduces the image-level mean absolute error from 13.73\% to 7.93\%
+compared to a directly trained baseline, while producing maps that closely
+follow the structure of the input image\footnote{The source code is publicly available at: \url{https://github.com/fglandry/road-snow-coverage-estimation}}.
 
-% \plainfootnote{The code for TrajFusionNet+ is available at \url{https://github.com/fglandry/TrajFusionNetPlus}.}
 
 \end{abstract}
 
 \begin{IEEEkeywords}
-%pedestrian crossing intention, transformer, computer vision, deep learning, autonomous driving
+Snow coverage estimation, dense prediction, self-distillation, weakly supervised learning
 \end{IEEEkeywords}
 
 \section{Introduction}
 
-%Understanding pedestrian behavior is a critical component of ensuring safety in autonomous driving systems. Although progress has been made in pedestrian detection and in recognizing when pedestrians are actively crossing, predicting future actions remains challenging. Pedestrian behavior is highly dynamic, shaped by interactions with other road users as well as the surrounding environmental context \cite{galvao2023pedestrian}. From an ego-vehicle perspective, occlusions from other pedestrians, vehicles, and infrastructure further complicate the task \cite{zhang2023pedestrian}. Despite these difficulties, predicting crossing intention is vital for enabling autonomous vehicles to brake or reroute proactively in urban environments.
+Snow accumulation on road surfaces is a major cause of winter traffic
+accidents \cite{abohassan2022effects}, and road authorities rely on timely information about road
+conditions to plan maintenance operations such as plowing and salting.
+Roadside surveillance cameras, deployed as part of Road Weather Information
+Systems (RWIS), provide continuous visual coverage of the road network and
+have been used to estimate snow coverage automatically with deep
+learning~\cite{pan2021real, snowcoverage2022, wang2026winter}. However, existing approaches predict a single
+global coverage value per image, which does not indicate where snow is
+located on the road, e.g. in specific lanes or along road edges.
 
-%Multiple recent models achieve strong results on datasets such as PIE \cite{rasouli_pie_2019} and JAAD \cite{rasouli_1_are_2017}. However, many of these models have been shown to exhibit substantial overfitting in cross-dataset evaluation scenarios when trained on one dataset and evaluated on another \citep{gesnouin2022assessing}. The prevailing practice in the literature has been to report results on multiple datasets, but typically by training and testing on the same dataset. This approach can inflate reported performance and does not reflect real-world deployment scenarios in autonomous vehicles, where models are generally not retrained for each environment.
+Predicting dense snow coverage maps would provide this information, but
+pixel-level annotations of snow are costly and ambiguous to produce. Currently available datasets for snow coverage prediction only provide image-level coverage labels \cite{karaa2024visnow, snowcoverage2022, cordes2023camera}. Learning dense
+maps from such labels is a weakly supervised problem: many maps share the
+same categorical coverage label, and dense predictors trained directly on global labels
+tend either to fail to learn the target or to collapse to spatially uniform
+maps that match the global coverage but carry no spatial information.
 
-%In this work, we introduce TrajFusionNet+, a novel model for pedestrian crossing intention prediction that achieves state-of-the-art performance while demonstrating improved generalizability when compared to prior models. TrajFusionNet+ builds upon our previous architecture, TrajFusionNet \citep{landry2025trajfusionnet}. The proposed architecture comprises three branches: (1) a Sequence Attention Module (SAM), which processes a sequential representation of past and predicted pedestrian trajectories and vehicle speed; (2) a Visual Attention Module (VAM), which utilizes a visual representation of the pedestrian trajectories by overlaying observed and predicted bounding boxes onto scene images; and (3) a Graph Attention Module (GAM), which extracts pedestrian-centric graphs from segmented scene images and explicitly models spatial relationships between pedestrians and traffic elements. 
-
-% The GAM branch is a new addition in TrajFusionNet+ and is based on the TokenGT graph transformer \cite{kim2022pure} to process pedestrian-centric graphs, which we show to outperform a graph convolutional network baseline within our model. Another enhancement over the previous TrajFusionNet model is the modeling of temporal dependencies in the VAM branch through an encoder-only transformer operating on features extracted from the visual scene context at different timesteps. TrajFusionNet+ achieves improved state-of-the-art performance on the two most widely used pedestrian crossing intention datasets, PIE and JAAD. Additionally, we propose a new evaluation protocol for
-% pedestrian crossing intention prediction, where models are trained jointly on the PIE and JAAD datasets and evaluated separately on each. This protocol shows superior generalization of TrajFusionNet+ compared to existing state-of-the-art methods.
+In this work, we propose a recursive self-distillation pipeline that learns
+dense road snow coverage maps from image-level labels only. Our contributions
+are as follows:
+\begin{itemize}
+  \item A structural teacher trained with spatial spread and edge-aware
+  smoothness regularization, which provides spatial guidance that prevents
+  spatial collapse in a student conditioned on a global coverage predictor.
+  \item A coarse-to-fine self-distillation procedure that progressively
+  increases the resolution of the predicted maps while preserving their spatial structure, followed by a label-agreement-weighted distillation step that improves calibration.
+  \item An evaluation protocol based on structural proxy metrics to address the absence of dense ground truth, demonstrating that the proposed pipeline outperforms both baselines trained directly on global labels and ablated versions of the proposed pipeline.
+\end{itemize}
 
 \section{Related Work}
+\begin{figure}[t]
+    \begin{center}
+        \includegraphics[width=0.95\linewidth]{figures/heatmap_examples_3.png}
+    \end{center}
+   \vspace*{-10pt}
+   \caption{Examples of snow coverage maps generated using the proposed recursive self-distillation pipeline. Each map is a dense ($224\times224$) representation, with pixel values indicating snow coverage levels ranging from 0 to 100\%.}
+\label{fig:figure1_examples}
+\end{figure}
 
-%In this section, we briefly review prior work on pedestrian crossing intention prediction; more comprehensive surveys can be found in \cite{LANDRY2024129105, galvao2023pedestrian}. 
+\textbf{Road snow coverage from cameras.}
+Most camera-based approaches estimate winter road conditions at the image level. Pan~\textit{et al.}~\cite{pan2021real} classify roadside camera images into four road surface condition categories. 
+% Keep if the we report unseen-camera results; replaces the line above:
+% surface condition categories, reaching 95\% accuracy but about 80\% on cameras unseen during training.
+Wang~\textit{et al.}~\cite{wang2026winter} and the ViSnow dataset~\cite{karaa2024visnow} also focus on image-level snow classification. Finer labels were introduced in~\cite{snowcoverage2022}, where each image is annotated with the fraction of the road surface covered by snow, in 10\% steps from 0 to 100\%. Cordes and Broszio~\cite{cordes2023camera} classify road patches into three snow coverage types.
 
-%Many approaches in the literature address the pedestrian intention problem by modeling sequential features (such as pose keypoints, bounding boxes, and vehicle speed) using RNN- or transformer-based architectures. Incorporating multiple modalities generally improves performance but often increases inference time. These approaches include LSOP-Net \cite{liu2025long}, a multimodal RNN with temporal attention, and PedFormer \cite{rasouli2022pedformer}, which captures dependencies between modalities with early multi-head cross-attention. Vision transformers have also been applied to pedestrian intention prediction by leveraging self-attention over image patches \citep{lorenzo_4_capformer_2021}.
+Closest to our setting, Moroto~\textit{et al.}~\cite{moroto2024snow} localize snow- or ice-covered areas in fixed roadside images without pixel annotations, using an anomaly detector trained on normal road images only. Their maps, however, flag abnormal regions rather than coverage levels, and are evaluated only qualitatively. To our knowledge, no prior work learns dense maps of snow coverage level from image-level coverage labels.
 
-%Graph-based methods have also shown strong performance by modeling interactions through scene graphs. Most methods use graph convolutional networks (GCNs) to learn from spatial or spatiotemporal relationships \cite{yang2024real, song2022pedestrian}. Other methods apply GCNs to pose keypoints \cite{cadena2022pedestrian, yang2023dpcian, xie2025gtranspdm}. In PedAST-GCN, Ling et al. \cite{ling2024pedast} employ graph representations that integrate bounding box and vehicle speed modalities alongside pose keypoints into GCN layers, followed by attention layers.
+\textbf{Weakly supervised dense prediction.}
+Weakly supervised semantic segmentation derives pixel-level predictions from
+image-level labels, classically through class activation maps ~\cite{zhou2016learning}. Recent methods exploit the dense knowledge of vision-language models such as ClIP~\cite{lin2023clip, yang2025exploring}; ExCEL~\cite{yang2025exploring}, for instance, enriches the text embeddings of each class and calibrates CLIP's patch features to obtain finer activation maps. These methods target object categories and produce binary masks of where a class is present. Snow coverage differs on both counts: the label is a continuous level rather than a class, and snow is spread over the road surface rather than forming a distinct object. As discussed in Section~\ref{sec:problem_formulation}, supervising a dense regressor through its mean alone is underdetermined and tends collapse to uniform maps. 
 
-%TrajFusionNet+ builds on our earlier TrajFusionNet architecture \cite{landry2025trajfusionnet}, enhancing its two core components: the Sequence Attention Module (SAM) and the Visual Attention Module (VAM). In the original TrajFusionNet, the SAM branch uses an encoder–decoder transformer to predict future trajectories and vehicle speed, which are subsequently fed into an encoder-only transformer. The VAM branch processes scene images overlaid with observed and predicted bounding boxes using Visual Attention Networks (VANs) \cite{guo2023visual}. Outputs from the VAM and SAM branches are passed through projection layers and then combined via dense layers in a late-fusion fashion.
+\textbf{Knowledge distillation and self-distillation.}
+Knowledge distillation trains a student network to reproduce the outputs of a teacher~\cite{hinton2015distilling}. In self-distillation, teacher and student share the same architecture, and successive generations of students can outperform their teachers~\cite{furlanello2018born}. Distillation is typically used to compress models or improve classification. Here, we use it to transfer spatial structure: from a structural teacher to students conditioned on a global coverage predictor, and from coarse to progressively finer coverage maps.
+%Another weakly supervised approach: \cite{moroto2024snow}.
 
 
 \section{Method}
 
 \subsection{Problem Formulation}
+\label{sec:problem_formulation}
 
-We consider a dataset of road images $x_b \in \mathbb{R}^{3\times H\times W}$,
-each annotated only with an image-level label $y_b\in[0,M]$ giving the overall
+Given a dataset of road images $x \in \mathbb{R}^{3\times H\times W}$,
+each annotated only with an image-level label $y\in[0,M]$ giving the overall
 snow coverage of the road surface, where $M$ denotes full coverage. Each image
-is paired with a binary road mask $m_b(p)\in\{0,1\}$, obtained from a semantic
+is paired with a binary road mask $m(p)\in\{0,1\}$, obtained from a semantic
 segmentation model, where $p$ indexes image pixels. No pixel-level or
-region-level snow annotations are available.
+region-level snow annotations are available. For readability, all quantities
+below are defined for a single image; each loss is averaged over the $B$
+images of a mini-batch.
 
-The goal is to predict a dense snow coverage map $h_b(c)\in[0,M]$ over a
+The goal is to predict a dense snow coverage map $h(c)\in[0,M]$ over a
 $G\times G$ grid of cells $c$ covering the image, up to the input resolution
-($G=224$), that describes how snow is spatially distributed along the road.
+($G=224$), that describes how snow is spatially distributed along the road. Examples of dense snow coverage maps are shown in Figure~\ref{fig:figure1_examples}.
 Since only the global label is observed, the map is supervised indirectly: its
-mean over the road region, $\hat{y}_b$ (Eq.~\ref{eq:equation_2}), must match
-$y_b$. This constraint alone is underdetermined, as many maps, including a
+mean over the road region, $\hat{y}$, must match
+$y$. This constraint alone is underdetermined, as many maps, including a
 spatially uniform one, share the same road mean. The task is therefore a
 weakly supervised dense regression problem, in which the spatial structure of
 the map must be inferred from image content rather than from direct
 supervision.
+ 
 
 
 
@@ -122,7 +169,7 @@ An overview of the proposed recursive self-distillation training pipeline is pre
 
 \begin{figure*}
     \begin{center}
-        \includegraphics[width=1.0\linewidth]{figures/diagram_heatmap_generator.png}
+        \includegraphics[width=0.8\linewidth]{figures/architecture2.png}
     \end{center}
    \vspace*{-10pt}
    \caption{Recursive Self-Distillation Pipeline for Dense Spatial Distribution Estimation of Snow Coverage}
@@ -133,231 +180,170 @@ We begin by training a global snow coverage regressor, \(\mathcal{G}\), to predi
 
 \subsection{Structural Teacher}
 
-The next step in the training pipeline involves training a structural teacher, $\mathcal{T}_{\mathrm{struct}}$, designed to capture the spatial distribution and structural layout of snow within the image, independently of the overall snow coverage level. Accordingly, the structural teacher is not conditioned on the global coverage prediction provided by $\mathcal{G}$. In subsequent stages of the pipeline, $\mathcal{T}_{\mathrm{struct}}$ provides structural guidance to the map predictor, helping prevent spatial collapse. This failure mode occurs when the map predictor, conditioned on the global coverage prediction from $\mathcal{G}$, assigns similar snow coverage values across all spatial locations to minimize the loss with respect to the global snow coverage target (shown in Table~\ref{tab:baseline_evaluation} in Appendix ~\ref{sec:evaluation_baselines}).
+The next step in the training pipeline involves training a structural teacher, $\mathcal{T}_{\mathrm{struct}}$, designed to capture the spatial distribution and structural layout of snow within the image, independently of the overall snow coverage level. Accordingly, the structural teacher is not conditioned on the global coverage prediction provided by $\mathcal{G}$. In subsequent stages of the pipeline, $\mathcal{T}_{\mathrm{struct}}$ provides structural guidance to the map predictors conditioned on $\mathcal{G}$, which otherwise suffer from spatial collapse (see Appendix~\ref{sec:evaluation_baselines}).
 
-The structural teacher, $\mathcal{T}_{\mathrm{struct}}$, is implemented using a shallow ViT with 4 layers ($n_{\mathrm{heads}}=8$, $d_{\mathrm{model}}=256$). It is trained using a combination of weakly supervised and unsupervised loss components. The weakly supervised component comprises a mean squared error (MSE) loss against the global snow coverage target and a spatial spread regularization loss. The unsupervised component consists of an edge-aware smoothness regularization loss. These losses are described in more details in the following sections.
+The structural teacher, $\mathcal{T}_{\mathrm{struct}}$, is implemented using a shallow ViT with 4 layers, and is trained with an MSE loss against the global label combined with the two regularization losses described below.
 
-\textbf{Spatial Spread Regularization}: To encourage sufficient spatial variation in the predicted coverage maps, we introduce a spatial spread regularization loss. Let $h_b(c)\in[0,M]$ denote the predicted heatmap value at grid cell $c=(i,j)$ for image $b$, where $M$ is the maximum heatmap value, set to 1 in our experiments. 
-
-%The predicted heatmap is obtained from the grid logits $z_b(c)$ through a sigmoid activation:
-
-%\begin{equation}
-%h_b(c) = M,\sigma\big(z_b(c)\big).
-%\end{equation}
-
-Let $m_b(p)\in\{0,1\}$ denote the pixel-level road mask, where $p$ indexes input image pixels. We define $P(c)$ as the set of pixels corresponding to grid cell $c$, and compute the fraction of each cell occupied by the road region as
+\textbf{Spatial Spread Regularization}: To encourage sufficient spatial variation in the predicted coverage maps, we introduce a spatial spread regularization loss. Let $h(c)$ denote the predicted coverage map value at grid cell $c=(i,j)$. We define $P(c)$ as the set of pixels corresponding to grid cell $c$, and compute the fraction of each cell occupied by the road region as $\omega(c) = \tfrac{1}{|P(c)|}\sum_{p\in P(c)} m(p)$.
+We denote the set of road cells, i.e. cells containing at least one road pixel, and its size by $\mathcal{R} = \{c : \omega(c) > 0\}$ and $N = |\mathcal{R}|$.
+The predicted mean snow coverage over the road region and the total road area, expressed in grid-cell equivalents, are given by
 \begin{equation}
-\omega_b(c) =
-\frac{1}{|P(c)|}
-\sum_{p\in P(c)} m_b(p).
-\end{equation}
-We denote the set of road cells of image $b$, i.e. cells containing at least one road pixel, and its size by
-\begin{equation}
-\mathcal{R}_b = \{\, c : \omega_b(c) > 0 \,\},
+\hat{y} =
+\frac{1}{A}
+\sum_c \omega(c)\,h(c),
 \qquad
-N_b = |\mathcal{R}_b| .
-\end{equation}
-The total road area, expressed in grid-cell equivalents, and the predicted mean snow coverage over the road region are given by
-\begin{equation}
-A_b = \max\left(\sum_c \omega_b(c), \epsilon\right),
-\qquad
-\hat{y}_b =
-\frac{1}{A_b}
-\sum_c \omega_b(c)\,h_b(c).
+A = \sum_c \omega(c).
 \label{eq:equation_2}
 \end{equation}
-where $\epsilon$ is a small constant preventing division by zero. The corresponding standard deviation of the predicted coverage values is
+The corresponding standard deviation of the predicted coverage values is
 \begin{equation}
-\sigma_b =
+\sigma =
 \sqrt{
-\frac{1}{A_b}
-\sum_c \omega_b(c)
-\big(h_b(c)-\hat{y}_b\big)^2
+\frac{1}{A}
+\sum_c \omega(c)
+\big(h(c)-\hat{y}\big)^2
 }.
 \end{equation}
-To encourage sufficient spatial variation, we define a target spread based on the maximum achievable standard deviation of a bounded map with mean equal to the ground-truth global snow coverage label $y_b\in[0,M]$:
-\begin{equation}
-s_b = \alpha\sqrt{y_b(M-y_b)},
-\end{equation}
+To encourage sufficient spatial variation, we define a target spread based on the maximum achievable standard deviation of a bounded map with mean equal to the ground-truth global snow coverage label $y\in[0,M]$: $s = \alpha\sqrt{y(M-y)}$,
 where $\alpha\in[0,1]$ (set to 0.5 in our experiments) controls the fraction of the maximum achievable spread enforced by the regularization term. The resulting loss penalizes predictions whose standard deviation falls below this target:
 \begin{equation}
 \mathcal{L}_{\mathrm{spread}} =
-\frac{1}{B}
-\sum_{b=1}^{B}
-\left[\max(0,s_b-\sigma_b)\right]^2.
+\left[\max(0,s-\sigma)\right]^2.
 \end{equation}
-where $B$ denotes the batch size. This regularization encourages the predicted coverage maps to exhibit sufficient spatial variation, which is essential in the structural teacher $\mathcal{T}_{\mathrm{struct}}$ to avoid assigning approximately uniform coverage values across the road region.
+This regularization prevents spatial collapse in the structural teacher $\mathcal{T}_{\mathrm{struct}}$.
 
-\textbf{Edge-Aware Smoothness Regularization}: To encourage local spatial consistency while preserving potential boundaries between regions with different visual appearances, we introduce an edge-aware smoothness loss. For each pair of horizontally or vertically adjacent cells $(c,c')\in\mathcal{N}$, we compute the absolute difference between their predicted coverage values, $\Delta h_b(c,c') = |h_b(c)-h_b(c')|$. Let $x_b(p)\in\mathbb{R}^3$ denote the normalized RGB input image. The average colour of each grid cell is given by
-\begin{equation}
-\bar{x}_b(c) =
-\frac{1}{|P(c)|}
-\sum_{p\in P(c)} x_b(p),
-\end{equation}
-and the mean absolute colour difference between neighboring cells by $\Delta x_b(c,c') = \tfrac{1}{3}\,\big\|\bar{x}_b(c)-\bar{x}_b(c')\big\|_1$. To restrict the loss to neighboring cells that both contain road pixels, we define the set of neighboring road-cell pairs
-\begin{equation}
-\mathcal{N}_b = \{\, (c,c')\in\mathcal{N} : c,c'\in\mathcal{R}_b \,\}.
-\end{equation}
-The edge-aware weighting term, $\exp(-\gamma\Delta x_b(c,c'))$, reduces the smoothness penalty between neighboring cells with substantial appearance differences, where $\gamma$ controls the sensitivity of the weighting to these differences. The resulting loss is defined as
+\textbf{Edge-Aware Smoothness Regularization}: To encourage local spatial consistency while preserving potential boundaries between regions with different visual appearances, we introduce an edge-aware smoothness loss. For each pair of horizontally or vertically adjacent cells $(c,c')\in\mathcal{N}$, we compute the absolute difference between their predicted coverage values, $\Delta h(c,c') = |h(c)-h(c')|$. Let $x(p)\in\mathbb{R}^3$ denote the normalized RGB input image. The average colour of each grid cell is $\bar{x}(c) = \tfrac{1}{|P(c)|}\sum_{p\in P(c)} x(p)$,
+and the mean absolute colour difference between neighboring cells by $\Delta x(c,c') = \tfrac{1}{3}\,\big\|\bar{x}(c)-\bar{x}(c')\big\|_1$. To restrict the loss to neighboring cells that both contain road pixels, we define the set of neighboring road-cell pairs $\mathcal{N}_{\mathcal{R}} = \{(c,c')\in\mathcal{N} : c,c'\in\mathcal{R}\}$.
+The edge-aware weighting term, $\exp(-\gamma\Delta x(c,c'))$, reduces the smoothness penalty between neighboring cells with substantial appearance differences, where $\gamma$ controls the sensitivity of the weighting to these differences. The resulting loss is defined as
 \begin{equation}
 \mathcal{L}_{\mathrm{smooth}} =
-\frac{
-\displaystyle
-\sum_{b=1}^{B}
-\sum_{(c,c')\in\mathcal{N}_b}
-\exp\big(-\gamma\Delta x_b(c,c')\big)\,
-\Delta h_b(c,c')
-}{
-\displaystyle
-\sum_{b=1}^{B}
-|\mathcal{N}_b|
-}.
+\frac{1}{|\mathcal{N}_{\mathcal{R}}|}
+\sum_{(c,c')\in\mathcal{N}_{\mathcal{R}}}
+\exp\big(-\gamma\Delta x(c,c')\big)\,
+\Delta h(c,c').
 \end{equation}
-The loss is averaged over valid neighboring road-cell pairs across the batch, encouraging spatially consistent predictions within visually homogeneous regions while allowing larger differences across regions with distinct visual appearances. We use $\gamma=1$ in $\mathcal{L}_{\mathrm{smooth}}$ in our experiments.
+This loss encourages spatially consistent predictions within visually homogeneous regions while allowing larger differences across regions with distinct visual appearances. We use $\gamma=1$ in $\mathcal{L}_{\mathrm{smooth}}$ in our experiments.
 
-\textbf{Total Structural Teacher Loss}: The total loss used to train the structural teacher combines an MSE loss against the global snow coverage targets with spatial spread and edge-aware smoothness regularization terms:
-\begin{equation}
-\mathcal{L}_{\mathrm{global}} = \frac{1}{B}\sum_{b=1}^{B}\big(\hat{y}_b - y_b\big)^2,
-\end{equation}
-where $\hat{y}_b$ is computed from the heatmap of the model being trained; $\mathcal{L}_{\mathrm{global}}$ is used in the same form at every stage of the pipeline.
+\textbf{Total Structural Teacher Loss}: The total loss used to train the structural teacher is
 \begin{equation}
 \mathcal{L}_{\mathrm{struct}} =
 \mathcal{L}_{\mathrm{global}}
 +\lambda_{\mathrm{spread}}\,\mathcal{L}_{\mathrm{spread}}
-+\lambda_{\mathrm{smooth}}\,\mathcal{L}_{\mathrm{smooth}}.
++\lambda_{\mathrm{smooth}}\,\mathcal{L}_{\mathrm{smooth}},
 \end{equation}
-We train the structural teacher $\mathcal{T}_{\mathrm{struct}}$ with $\lambda_{\mathrm{spread}}$ set to 0.1 and $\lambda_{\mathrm{smooth}}$ set to 0.2.
+\begin{equation}
+\mathcal{L}_{\mathrm{global}} = \big(\hat{y} - y\big)^2,
+\end{equation}
+where $\hat{y}$ is computed from the coverage map of the model being trained; $\mathcal{L}_{\mathrm{global}}$ is used in the same form at every stage of the pipeline. We train the structural teacher $\mathcal{T}_{\mathrm{struct}}$ with $\lambda_{\mathrm{spread}}$ set to 0.1 and $\lambda_{\mathrm{smooth}}$ set to 0.2.
 
 \subsection{Coarse Student Training with Structural Teacher Guidance}
 
-The next stage of the pipeline involves training a student model, $\mathcal{S}_{\mathrm{coarse}}$, which uses predictions from the frozen global predictor $\mathcal{G}$ to condition spatial map generation, ensuring that the overall snow coverage predicted by the map is consistent with the global estimate. The structural teacher $\mathcal{T}_{\mathrm{struct}}$ provides spatial guidance to help prevent spatial collapse, in which $\mathcal{S}_{\mathrm{coarse}}$ produces nearly uniform snow coverage values across spatial locations to minimize the loss with respect to the global snow coverage target. $\mathcal{S}_{\mathrm{coarse}}$ is initially trained at a coarse spatial resolution of $7\times7$. Its predictions will be used to train student models at progressively higher resolutions through the coarse-to-fine self-distillation stage later in the pipeline.
+The next stage of the pipeline involves training a student model, $\mathcal{S}_{\mathrm{coarse}}$, which uses predictions from the frozen global predictor $\mathcal{G}$ to condition spatial map generation, ensuring that the overall snow coverage predicted in the map is consistent with the global estimate, while $\mathcal{T}_{\mathrm{struct}}$ prevents spatial collapse. $\mathcal{S}_{\mathrm{coarse}}$ is initially trained at a coarse spatial resolution of $7\times7$. Its predictions will be used to train student models at progressively higher resolutions through the coarse-to-fine self-distillation stage later in the pipeline.
 
-All student models in the pipeline are based on a modified Swin Transformer in which patch merging is removed. Consequently, the token grid retains its spatial resolution throughout the network, with each layer maintaining one token per grid cell. We use four layers, comprising two pairs of alternating W-MSA and SW-MSA blocks. This modification preserves fine-grained spatial information while limiting the abstraction of features into increasingly high-level representations that are less useful for dense spatial map generation.
+%in which $\mathcal{S}_{\mathrm{coarse}}$ produces nearly uniform snow coverage values across spatial locations to minimize the loss with respect to the global snow coverage target.
 
-The $\mathcal{S}_{\mathrm{coarse}}$ model is trained with a dual loss consisting of the MSE with the global target and a centered teacher-student MSE loss using $\mathcal{T}_{\mathrm{struct}}$ as the teacher. Because the student and the teacher differ by an offset due to the conditioning of the student with the global coverage prediction, we compare
-their heatmaps only up to an additive constant. 
+All student models in the pipeline are based on a single-stage Swin Transformer \cite{liu2021swin} in which patch merging is removed. Consequently, the token grid retains its spatial resolution throughout the network, with each layer maintaining one token per grid cell (see Section~\ref{sec:training_settings} for details). This modification preserves fine-grained spatial information while limiting the abstraction of features into increasingly high-level representations that are less useful for dense spatial map generation.
 
-\textbf{Centered MSE loss}: Let $h^{\mathcal{T}}_b(c)\in[0,M]$ denote the heatmap predicted by the frozen
-structural teacher $\mathcal{T}_{\mathrm{struct}}$ at grid cell $c$ for image
-$b$, and $h^{\mathcal{S}}_b(c)\in[0,M]$ the heatmap predicted by the student.
-Since the global coverage level is already supervised through the label loss,
-we compare only the spatial structure of the two maps, i.e. each map minus its
-mean over the road region. Equivalently, with the difference map
-$d_b(c) = h^{\mathcal{S}}_b(c) - h^{\mathcal{T}}_b(c)$, the centered MSE is the
-variance of $d_b$ over the road cells:
+The $\mathcal{S}_{\mathrm{coarse}}$ model is trained with a dual loss consisting of the MSE with respect to the global target and a centered teacher-student MSE loss using $\mathcal{T}_{\mathrm{struct}}$ as the teacher. Because the student and the teacher differ by an offset due to the conditioning of the student with the global coverage prediction, we compare
+their coverage maps only up to an additive constant. 
+
+\textbf{Centered MSE loss}: Let $h^{\mathcal{T}}$ and $h^{\mathcal{S}}$ denote
+the coverage maps predicted by the frozen structural teacher
+$\mathcal{T}_{\mathrm{struct}}$ and by the student. With the difference map
+$d(c) = h^{\mathcal{S}}(c) - h^{\mathcal{T}}(c)$, the centered MSE is the
+variance of $d$ over the road cells:
 \begin{equation}
 \mathcal{L}_{\mathrm{cMSE}} =
-\frac{1}{B}\sum_{b=1}^{B}
-\frac{1}{N_b}\sum_{c\in\mathcal{R}_b}
-\big(d_b(c) - \bar{d}_b\big)^2,
+\frac{1}{N}\sum_{c\in\mathcal{R}}
+\big(d(c) - \bar{d}\big)^2,
 \qquad
-\bar{d}_b = \frac{1}{N_b}\sum_{c\in\mathcal{R}_b} d_b(c).
+\bar{d} = \frac{1}{N}\sum_{c\in\mathcal{R}} d(c).
 \end{equation}
 This loss is invariant to a constant offset between the two maps and
 therefore penalizes only differences in the spatial distribution of the
 predicted coverage along the road.
 
-\textbf{Total Teacher-Student Loss}:
-The total teacher--student loss
-$\mathcal{L}_{\mathrm{TS}}$ combines the global label loss with the centered
-teacher--student MSE:
+%\textbf{Total Teacher-Student Loss}:
+The total loss used to train the initial coarse student is
 \begin{equation}
-\mathcal{L}_{\mathrm{TS}} =
+\mathcal{L}_{\mathrm{coarse\mathcal{S}}} =
 \mathcal{L}_{\mathrm{global}}
 +\lambda_{\mathrm{cMSE}}\,\mathcal{L}_{\mathrm{cMSE}}.
 \end{equation}
-In our experiments, $\lambda_{\mathrm{cMSE}}$ is set to 1. The total teacher-student loss $\mathcal{L}_{\mathrm{TS}}$ is used to train the student
-$\mathcal{S}_{\mathrm{coarse}}$ at a coarse spatial resolution of
-$7\times7$ grid cells.
+In our experiments, $\lambda_{\mathrm{cMSE}}$ is set to 1.
 
 \subsection{Recursive Coarse-to-Fine Self-Distillation}
 
 In this stage, the previously trained coarse student $\mathcal{S}_{\mathrm{coarse}}$
-now becomes a teacher, denoted $\mathcal{T}_{7\times7}$. The goal is to train a
+now becomes a teacher ($\mathcal{S}_{\mathrm{coarse}}\rightarrow \mathcal{T}_{7\times7}$). The goal is to train a
 finer student at twice the spatial resolution ($\mathcal{S}_{14\times14}$), supervised by
 both the coarse teacher and the structural teacher. Repeating this
-coarse-to-fine distillation step several times yields progressively finer
-heatmaps. This yields fine-grained heatmaps that remain strongly correlated with the
-input image and well aligned with its edges, properties that are largely lost
-when high-resolution heatmaps are trained directly (see
-Table~\ref{tab:baseline_evaluation} in Appendix~\ref{sec:evaluation_baselines}). The coarse-to-fine self-distillation procedure ends with a fine-grained
-student $\mathcal{S}_{224\times224}$, which predicts heatmaps at the target fine-grained resolution of $224\times224$.
+coarse-to-fine distillation step several times, with $\mathcal{S}_{\mathrm{fine}}\rightarrow \mathcal{T}_{coarse}$ at each step, yields progressively finer
+coverage maps that remain strongly correlated with the
+input image and well aligned with its edges, properties that are difficult to preserve when high-resolution coverage maps are trained directly (see
+discussion in Appendix~\ref{sec:evaluation_baselines}). The coarse-to-fine self-distillation procedure ends with a fine-grained
+student $\mathcal{S}_{224\times224}$, which predicts coverage maps at the target fine-grained resolution of $224\times224$.
 
-At each iteration, the fine-grained student is trained with a combination of
-three losses: the global label loss $\mathcal{L}_{\mathrm{global}}$, the
-centered MSE $\mathcal{L}_{\mathrm{cMSE}}$ with respect to the output of the
-frozen structural teacher $\mathcal{T}_{\mathrm{struct}}$, and an MSE loss
-$\mathcal{L}_{\mathrm{coarse}}$ with respect to the output of the frozen coarse
-teacher $\mathcal{T}_{\mathrm{coarse}}$. We define a road-weighted MSE between
-a student heatmap $h^{\mathcal{S}}$ and a teacher heatmap $h^{\mathcal{T}'}$,
-with an optional per-image weight $w_b$:
+\textbf{Coarse-to-fine teacher-student loss}: We define a road-weighted MSE between
+a student map $h^{\mathcal{S}}$ and a teacher map $h^{\mathcal{T}}$,
+with an optional per-image weight $w$:
 \begin{equation}
-\mathcal{L}_{\mathrm{MSE}}\big(h^{\mathcal{S}}, h^{\mathcal{T}'}; w\big) =
-\frac{1}{B}\sum_{b=1}^{B}
-\frac{w_b}{A_b}\sum_{c}\omega_b(c)
-\big(h^{\mathcal{S}}_b(c) - h^{\mathcal{T}'}_b(c)\big)^2 .
+\mathcal{L}_{\mathrm{MSE}}\big(h^{\mathcal{S}}, h^{\mathcal{T}}; w\big) =
+\frac{w}{A}\sum_{c}\omega(c)
+\big(h^{\mathcal{S}}(c) - h^{\mathcal{T}}(c)\big)^2 .
 \label{eq:mse_teacher}
 \end{equation}
-Let $h^{\mathcal{C}}_b(c)$ denote the heatmap of $\mathcal{T}_{\mathrm{coarse}}$.
-The coarse-teacher loss is computed on the coarse teacher's grid, with the
-student's heatmap averaged over the road pixels of each of its cells, and
-$\omega_b$, $A_b$ computed on that grid:
+Let $h^{\mathcal{T}'}(c)$ denote the coverage map of $\mathcal{T}_{\mathrm{coarse}}$.
+The coarse-to-fine teacher-student loss is computed on the coarse teacher's grid:
 \begin{equation}
-\mathcal{L}_{\mathrm{coarse}} =
-\mathcal{L}_{\mathrm{MSE}}\big(h^{\mathcal{S}}, h^{\mathcal{C}}; 1\big),
+\mathcal{L}_{\mathrm{TS}} =
+\mathcal{L}_{\mathrm{MSE}}\big(h^{\mathcal{S}}, h^{\mathcal{T'}}; 1\big),
 \end{equation}
-and the total loss for the fine-grained student is
+The total loss for the fine-grained student can now be expressed as
 \begin{equation}
 \mathcal{L}_{\mathrm{C2F}} =
 \mathcal{L}_{\mathrm{global}}
 +\lambda_{\mathrm{cMSE}}\,\mathcal{L}_{\mathrm{cMSE}}
-+\lambda_{\mathrm{coarse}}\,\mathcal{L}_{\mathrm{coarse}}.
++\lambda_{\mathrm{TS}}\,\mathcal{L}_{\mathrm{TS}}.
 \end{equation}
-In our experiments, we set $\lambda_{\mathrm{cMSE}} = \lambda_{\mathrm{coarse}} = 1$.
+In our experiments, we set $\lambda_{\mathrm{cMSE}} = \lambda_{\mathrm{TS}} = 1$.
 
 \subsection{Final High-Resolution Self-Distillation Step}
 
-The final step of the training pipeline consists of training a fine-grained student, $\mathcal{S}_{\mathrm{final}}$, using the highest-resolution student obtained from the coarse-to-fine self-distillation as a teacher, $\mathcal{T}_{224\times224}$. The structural teacher is discarded, and we keep the frozen global predictor to calibrate the heatmap.
+The final step of the training pipeline consists of training a fine-grained student, $\mathcal{S}_{\mathrm{final}}$, now using as a teacher the highest-resolution student obtained from the recursive coarse-to-fine step ($\mathcal{S}_{224\times224}\rightarrow\mathcal{T}_{224\times224}$). The structural teacher is discarded, and we keep the frozen global predictor to condition the map prediction.
 
-We train the final student using a combination of the global label loss, $\mathcal{L}_{\mathrm{global}}$, and a trust-weighted decayed MSE loss between the student's output and the teacher's output. Let $h^{\mathcal{F}}_b(c)$ denote the heatmap of the frozen teacher
-$\mathcal{T}_{224\times224}$ and $\hat{y}^{\mathcal{F}}_b$ its mean coverage
-over the road region, computed as $\hat{y}_b$ in Eq.~\ref{eq:equation_2}. Since the teacher's
-heatmap may still display some mis-calibration with the global target, each image's distillation
-term is weighted by the agreement between the teacher's mean coverage and the
-ground-truth label:
-\begin{equation}
-w_b = \exp\!\left(-\frac{|\hat{y}^{\mathcal{F}}_b - y_b|}{\tau}\right),
-\end{equation}
+Let $h^{\mathcal{T}}(c)$ denote the coverage map of the frozen teacher
+$\mathcal{T}_{224\times224}$ and $\hat{y}^{\mathcal{T}}$ its mean coverage
+over the road region, computed as $\hat{y}$ in Eq.~\ref{eq:equation_2}. Since the teacher's
+map may still display some mis-calibration with the global target, each image's MSE term is weighted by the agreement between the teacher's mean coverage and the
+ground-truth label, $w = \exp(-|\hat{y}^{\mathcal{T}} - y|/\tau)$,
 where $\tau$ controls how quickly the teacher's influence decays with its
 error. The distillation loss is the road-weighted MSE of
 Eq.~\ref{eq:mse_teacher} on the student's grid,
-$\mathcal{L}_{\mathrm{distill}} = \mathcal{L}_{\mathrm{MSE}}(h^{\mathcal{S}}, h^{\mathcal{F}}; w)$,
-and the total loss for $\mathcal{S}_{\mathrm{final}}$ at epoch $e$ is
+$\mathcal{L}_{\mathrm{distill}} = \mathcal{L}_{\mathrm{MSE}}(h^{\mathcal{S}}, h^{\mathcal{T}}; w)$. The total loss for $\mathcal{S}_{\mathrm{final}}$ at epoch $e$ is
 \begin{equation}
 \mathcal{L}_{\mathrm{final}} =
 \mathcal{L}_{\mathrm{global}}
 +\lambda_{\mathrm{distill}}(e)\,\mathcal{L}_{\mathrm{distill}},
 \end{equation}
 where $\lambda_{\mathrm{distill}}(e)$ decays linearly from 1 at the first
-epoch to 0.2 at the last, progressively shifting the supervision from the
+epoch to 0.1 at the last, progressively shifting the supervision from the
 teacher to the global label. In our experiments, $\tau = 1$.
 
 At the end of the self-distillation pipeline, the fine-grained student
 $\mathcal{S}_{\mathrm{final}}$ is used for inference. It outputs spatial
-snow coverage maps at the target resolution of $224\times224$.
+snow coverage maps at the target resolution of $224\times224$, with conditioning from the global predictor (see Inference box in Figure~\ref{fig:figure1_architecture}).
 
 \subsection{Training and Model Settings}
 \label{sec:training_settings}
 
-All images are resized to $224\times224$ and normalized with a mean and
-standard deviation of 0.5 per channel. Road masks are obtained with a
-pretrained semantic segmentation model and are kept fixed during training.
-Snow coverage labels range from 0 to $M=1$.
+All images are resized to $224\times224$ and normalized to $[-1, 1]$. Road masks are obtained using a pretrained semantic segmentation model, Firefly, which combines a DINOv3 encoder with a lightweight segmentation head trained on the SegFly dataset for aerial-view semantic segmentation \cite{gross2026segfly}. The resulting masks are kept fixed during training. Snow coverage labels range from 0 to $M=1$.
 
 \textbf{Global predictor}: $\mathcal{G}$ is a ViT-Base/16 initialized from
 ImageNet-21k weights and fine-tuned with an MSE loss on the global label. Its
-768-dimensional CLS embedding is projected to the student's width and
-prepended to the token sequence as a conditioning token.
+768-dimensional CLS embedding is linearly projected to the student's width
+($d_{\mathrm{model}}=256$) and used as a conditioning token, which is added to
+every attention window so that all grid cells can attend to it.
 
 \textbf{Structural teacher}: $\mathcal{T}_{\mathrm{struct}}$ uses the first 4
 layers of the same ImageNet-21k ViT-Base ($d_{\mathrm{model}}=768$, 12 heads),
@@ -374,7 +360,7 @@ The coarse-to-fine stage uses grids of $7$, $14$, $28$, $56$, $112$ and $224$.
 
 \textbf{Optimization}: All models are trained for 30 epochs with AdamW
 (learning rate $5\times10^{-5}$, weight decay $10^{-4}$, constant learning
-rate), without data augmentation. The batch size is 16 for grids up to
+rate). The batch size is 16 for grids up to
 $56\times56$, 8 at $112\times112$ and 2 at $224\times224$, constrained by the
 12~GB of memory of the NVIDIA RTX 3060 GPU used for all experiments. For each
 stage, the checkpoint with the lowest validation loss is retained.
@@ -387,200 +373,194 @@ stage, the checkpoint with the lowest validation loss is retained.
 We use the road snow coverage dataset introduced in~\cite{snowcoverage2022},
 which consists of images from roadside surveillance cameras of the Road
 Weather Information System (RWIS) in Ontario, Canada, collected through the
-Ontario 511 API. The images were captured in daytime during winter 2022 at
+Ontario 511 API. The images were captured in daytime during winter at
 297 distinct camera locations and viewing angles. Each image is manually
 annotated with a single image-level label giving the fraction of the road
 surface covered by snow, from 0\% to 100\% in 10\% increments (11 classes,
 each containing at least 5\% of the images). No spatial annotations are
 provided. We use the dataset's stratified split of 930 training, 199
-validation and 200 test images. Following the preprocessing described in
-Section~\ref{sec:training_settings}, all images are resized to
-$224\times224$, and labels are treated as continuous targets in $[0, M]$,
-with $M=1$ corresponding to full coverage.
+validation and 200 test images.
 
 \subsection{Evaluation Metrics}
 \label{sec:evaluation_metrics}
 
 Since no pixel-level snow annotations are available, we evaluate the predicted
-maps with one accuracy metric against the image-level labels and two
-structural proxy metrics that measure whether the maps follow the content of
+maps with mean absolute error (MAE) against the image-level labels and three structural proxy metrics that measure whether the maps follow the spatial structure of
 the input image.
 
 \textbf{Mean absolute error (MAE)}: The accuracy of the global coverage
 implied by the map is measured as the mean absolute error between its mean
-over the road region, $\hat{y}_b$ (Eq.~\ref{eq:equation_2}), and the label:
-\begin{equation}
-\mathrm{MAE} = \frac{1}{|\mathcal{D}|}\sum_{b\in\mathcal{D}} \big|\hat{y}_b - y_b\big|,
-\end{equation}
-where $\mathcal{D}$ is the test set. 
+over the road region, $\hat{y}$ (Eq.~\ref{eq:equation_2}), and the label,
+$\mathrm{MAE} = \tfrac{1}{|\mathcal{D}|}\sum_{(x,y)\in\mathcal{D}} |\hat{y}(x) - y|$,
+where $\mathcal{D}$ is the test set of image--label pairs.
 %MAE is expressed in label units
 %($M=10$, i.e. one unit corresponds to 10\% coverage).
 
-\textbf{Structural metrics}: Both structural metrics are computed on the
-model's own output grid. The heatmap and the image are averaged over the road
-pixels of each cell, and only cells at least half covered by road,
-$\mathcal{R}^{+}_b = \{c : \omega_b(c)\geq 0.5\}$, are considered. Let
-$\ell_b(c)$ denote the mean luminance  of the road pixels of
-cell $c$, and $\Delta x_b(c,c')$ the mean absolute RGB difference between
-neighboring cells, computed on the unnormalized image in $[0,1]$. Both
+\textbf{Structural metrics}: The three structural metrics that we evaluate are computed on the
+model's own output grid. Only cells at least half covered by road,
+$\mathcal{R}^{+} = \{c : \omega(c)\geq 0.5\}$, are considered. Let
+$\ell(c)$ denote the mean luminance  of the road pixels of
+cell $c$, and $\Delta x(c,c')$ the mean absolute RGB difference between
+neighboring cells. The first two
 metrics use the Spearman rank correlation $\rho_S$, which is insensitive to
-the absolute scale of the maps.
+the absolute scale of the maps, and are computed per image and averaged over
+the test set.
 
 \emph{Image correlation} measures the agreement between the predicted map and the luminance of the input image over the road region:
 \begin{equation}
-\mathrm{Corr}_b = \rho_S\big(\{h_b(c)\}_{c\in\mathcal{R}^{+}_b},\ \{\ell_b(c)\}_{c\in\mathcal{R}^{+}_b}\big).
+\mathrm{Corr} = \rho_S\big(\{h(c)\}_{c\in\mathcal{R}^{+}},\ \{\ell(c)\}_{c\in\mathcal{R}^{+}}\big).
 \end{equation}
 
 \emph{Edge alignment} measures whether transitions in the predicted map
 coincide with edges in the image rather than occurring within visually
 uniform regions. Over the pairs of neighboring road cells
-$\mathcal{N}^{+}_b = \{(c,c')\in\mathcal{N} : c,c'\in\mathcal{R}^{+}_b\}$,
+$\mathcal{N}^{+} = \{(c,c')\in\mathcal{N} : c,c'\in\mathcal{R}^{+}\}$,
 \begin{equation}
-\mathrm{Align}_b = \rho_S\big(\{\Delta h_b(c,c')\},\ \{\Delta x_b(c,c')\}\big)_{(c,c')\in\mathcal{N}^{+}_b}.
+\mathrm{Align} = \rho_S\big(\{\Delta h(c,c')\},\ \{\Delta x(c,c')\}\big)_{(c,c')\in\mathcal{N}^{+}}.
 \end{equation}
 
+\emph{Normalized spread} complements the two rank-based metrics, which are
+insensitive to the amplitude of the maps: a nearly uniform map can still obtain
+high correlation and edge alignment. Normalized spread measures the spatial contrast of the
+predicted map as its standard deviation over the road cells, $\sigma^{+}$,
+relative to the maximum achievable for a map in $[0,M]$ with mean $y$, $\mathrm{NS} = \sigma^{+}/\sqrt{y\,(M-y)}$.
+It ranges from 0 for a uniform map to 1 for a binary map, and is computed
+only for images with $0<y<M$.
 
-\subsection{Results}
 
-The proposed recursive self-distillation pipeline is evaluated against evaluation metrics in Table~\ref{tab:results}. The pipeline is compared against versions of the pipeline where later steps are removed, and against a baseline where the predictor is trained directly on target labels.
 
-We observe that the student obtained after the full pipeline, $\mathcal{S}_{\mathrm{final}}$, obtains the best MAE and edge aligment scores, and the second-best correlation score. $\mathcal{S}_{224\times224}$ is the student obtained after the pipeline. without including the final step. $\mathcal{T}_{\mathrm{struct}}$ is the structural teacher used in the pipeline, a ViT ($28\times28$) trained with $\mathcal{L}_{\mathrm{struct}}$. We observe that it obtains lower MAE and structural metrics, as it hasn't been through self-distillation at all. A Swin Transformer trained similarly with with $\mathcal{L}_{\mathrm{struct}}$ at the input resolution performs badly across metrics. We also compare against a Swin transformer baseline that is is trained directly on target labels. Without global conditioning, the obtained MAE is significantly higher, showing that Swin has a challenge learning dense heatmaps on its own. When adding global conditioning, the correlation goes down by a considerable amount, indicating a loss of structure.
+\subsection{Results and Discussion}
 
 
 \begin{table*}[t]
 \centering
-\caption{Comparison of pipeline configurations and baselines. Best results are shown in bold.}
+\newcommand{\rid}[1]{\makebox[1.6em][l]{(#1)}}
+\caption{Comparison of the proposed pipeline with ablation variants and baselines. \\ Best results are shown in bold, and second-best results are underlined.}
 \label{tab:results}
 \resizebox{0.7\textwidth}{!}{%
-\begin{tabular}{lccc}
+\begin{tabular}{l>{\centering\arraybackslash}p{2.0cm}ccc}
 \toprule
-Method & MAE (\%) $\downarrow$ & Correlation $\uparrow$ & Edge alignment $\uparrow$ \\
+\multirow{3}{*}{Method} & \multirow{3}{*}{MAE (\%) $\downarrow$} & \multicolumn{3}{c}{\textit{Structural metrics}} \\
+\cmidrule(lr){3-5}
+ & & Correlation $\uparrow$ & \begin{tabular}[c]{@{}c@{}}Edge\\alignment $\uparrow$\end{tabular} & \begin{tabular}[c]{@{}c@{}}Normalized\\spread\end{tabular} \\
 \midrule
-\multicolumn{4}{l}{\textit{Training pipeline configurations}} \\
-$\mathcal{S}_{\mathrm{final}}$: Student obtained after full pipeline                  & \textbf{7.93} & 0.675          & \textbf{0.690} \\
-$\mathcal{S}_{224\times224}$: Student obtained after pipeline w/o final step            & 8.35          & \textbf{0.686} & 0.666 \\
-$\mathcal{T}_{\mathrm{struct}}$: ViT ($28\times28$) trained with $\mathcal{L}_{\mathrm{struct}}$ & 8.84          & 0.446          & 0.403 \\
-Swin Transformer ($224\times224$) trained with $\mathcal{L}_{\mathrm{struct}}$ & 13.34          & 0.378          & 0.381 \\
+\multicolumn{5}{l}{\textit{Training Pipeline}} \\
+\rid{1}$\mathcal{S}_{\mathrm{final}}$: Student obtained after full pipeline                  & \textbf{7.93} & 0.675          & \underline{0.690} & 0.308  \\
 \midrule
-\multicolumn{4}{l}{\textit{Baselines}} \\
+\multicolumn{5}{l}{\textit{Training Pipeline Ablations}} \\
+\rid{2}w/o final distillation step (predictions from $\mathcal{S}_{224\times224}$)            & 8.35          & \underline{0.686} & 0.666 & 0.358 \\
+\rid{3}w/o coarse-to-fine distillation ($\mathcal{T}_{224\times224}$ distilled directly from $\mathcal{T}_{\mathrm{struct}}$)            & 8.29          & 0.546 & 0.549 & 0.284 \\
+\rid{4}w/o any distillation (predictions from $\mathcal{T}_{\mathrm{struct}}$) & 8.84          & 0.446          & 0.403 & 0.426 \\
+\midrule
+\multicolumn{5}{l}{\textit{Architecture Ablations}} \\
+
+\rid{5}$\mathcal{S}_{\mathrm{final}}$ using ExCEL \cite{yang2025exploring} as $\mathcal{T}_{\mathrm{struct}}$                           & \underline{7.98}         & \textbf{0.705}          & \textbf{0.748} & 0.130 \\
+
+\rid{6}$\mathcal{S}_{\mathrm{final}}$ using standard Swin + FPN for all students                           & 8.84         & 0.502          & 0.250 & 0.445 \\
+\rid{7}$\mathcal{T}_{\mathrm{struct}}$ using Swin {\tiny ($224\times224$)} w/o patch merging instead of ViT {\tiny($28\times28$)} & 13.34          & 0.378          & 0.381 & 0.870 \\
+
+\midrule
+\multicolumn{5}{l}{\textit{Baselines}} \\
 % ($224\times224$)
-Swin Transformer ($224\times224$)                           & 13.73         & 0.287          & 0.334 \\
-\quad + global conditioning                                  & 8.10          & 0.105          & 0.628 \\
+\rid{8}Swin Transformer ($224\times224$)                           & 13.73         & 0.287          & 0.334 & 0.909 \\
+\rid{9}\quad + global conditioning                                  & 8.10          & 0.105          & 0.628 & 0.022 \\
 %ViT ($56\times56$)                            %               & 10.47         & 0.278        %  & 0.411 \\
 %\quad + global conditioning                   %               & 7.95          & 0.001        %  & 0.504 \\
+\midrule
+\multicolumn{5}{l}{\textit{Global Predictor}} \\
+% ($224\times224$)
+\rid{10} $\mathcal{G}$: Global Predictor (ViT)                            & 8.11         & ---          & --- & --- \\
 \bottomrule
 \end{tabular}
 }
 \end{table*}
+% ViT {\tiny($28\times28$)} trained with $\mathcal{L}_{\mathrm{struct}}$
 
-%the metrics described in ~\ref{sec:evaluation_metrics}
+The proposed recursive self-distillation pipeline is evaluated in
+Table~\ref{tab:results} using the metrics described in
+Section~\ref{sec:evaluation_metrics}. It is compared against ablations of the
+pipeline steps, ablations in which the architecture of a component is changed,
+and baselines trained directly on the target labels.
 
-% \begin{table*}[t]
-% \centering
-% \caption{Comparison of pipeline configurations and other methods for the prediction of spatial snow cover distribution. Best results per column are shown in \textbf{bold}. $\downarrow$: lower is better; $\uparrow$: higher is better.}
-% \label{tab:ablation}
-% \small
-% \setlength{\tabcolsep}{5pt}
-% \begin{tabular}{lccc}
-% \toprule
-% \textbf{Configuration} & \textbf{MAE} $\downarrow$ & \textbf{Corr.} $\uparrow$ & \textbf{Edge align.} $\uparrow$ \\
-% \midrule
-% Full recursive self-distillation pipeline        & \textbf{0.79} & 0.67 & \textbf{0.69} \\
-% Remove final HD self-distillation step           & 0.84 & \textbf{0.69} & 0.67 \\
-% Structural teacher only (remove steps 3--5)      & 0.88 & 0.45 & 0.40 \\
-% \midrule
-% Swin Transformer baseline                        & 1.37 & 0.29 & 0.33 \\
-% ViT baseline (56x56)                        & 1.37 & 0.29 & 0.33 \\
-% \bottomrule
-% \end{tabular}
-% \end{table*}
+The student $\mathcal{S}_{\mathrm{final}}$ obtained after the full pipeline \ding{172}
+achieves the best MAE, improving even upon the global predictor $\mathcal{G}$
+alone \ding{181} (7.93\% vs.\ 8.11\%). It also obtains the second-best edge alignment and a correlation close to the best, indicating that the predicted coverage maps compare favorably with the other methods in following the structure of the input image.
 
+When it comes to training pipeline ablations, removing the final distillation step (predictions from
+$\mathcal{S}_{224\times224}$) slightly improves correlation but increases the
+MAE and lowers edge alignment \ding{173}. Removing the coarse-to-fine
+distillation \ding{174}, or the entire self-distillation altogether (predictions from
+$\mathcal{T}_{\mathrm{struct}}$) \ding{175}, both degrade the structural
+metrics, showing that each step of the pipeline contributes to the results.
 
-\subsection{Ablation Study}
+In the architecture ablations, using ExCEL~\cite{yang2025exploring} as
+$\mathcal{T}_{\mathrm{struct}}$ yields a competitive MAE and the best
+structural metrics \ding{176}, but its low normalized spread reveals a lack of variance in the predicted maps,
+indicating spatial collapse. Replacing the single-stage Swin students with a
+standard Swin and an FPN decoder degrades most metrics, particularly edge
+alignment \ding{177}. In the structural teacher $\mathcal{T}_{\mathrm{struct}}$, we observe that using a single-stage Swin instead of a ViT degrades most metrics (\ding{178} vs. \ding{175}). Finally, the proposed
+pipeline outperforms the Swin baseline \ding{179} on all metrics except normalized spread; with global
+conditioning \ding{180}, the baseline reaches a comparable MAE but collapses spatially,
+with a much lower correlation and normalized spread.
 
-% We conducted an ablation study to assess the contribution of individual components within TrajFusionNet+ to the overall model performance. Table~\ref{tab:ablation_study} reports results for scenarios where specific modules were removed or altered.
-
-% Starting with the GAM branch, Scenario 1 removes the entire branch, which leads to a small but consistent reduction in performance across most metrics and datasets, showing the branch's importance. Scenario 2 replaces the TokenGT graph transformer with a baseline two-layer GCN, leading to a slight performance drop that shows the advantage of the transformer-based TokenGT for pedestrian-centric graph modeling. Scenario 3 involves replacing SegFormer, the semantic segmentation backbone in the GAM module, with the lighter-weight DeepLabV3 model \cite{chen2017rethinking}, resulting in a small decrease on PIE but little change on JAAD{\scriptsize all}.
-
-% For the VAM branch, Scenario 4 simplifies the module to a single VAN network, yielding a minor drop on PIE and a larger one on JAAD{\scriptsize all}, indicating the value of temporal modeling. Scenario 5 removes the overlay of observed and predicted bounding boxes from the scene images, causing a small decrease on PIE and a substantial drop on JAAD{\scriptsize all}, demonstrating the benefit of augmenting the visual input with trajectory information.
-
-% For the SAM branch, Scenario 6 removes the predicted trajectory tensor from the transformer input, producing a significant decrease on PIE but minimal change on JAAD{\scriptsize all}. Scenario 7 excludes vehicle speed from the input modalities, leading to a noticeable decrease in performance across metrics on the PIE dataset, and a small decrease on the JAAD{\scriptsize all} dataset.
+One limitation of the proposed approach is its occasional misclassification of non-snow artifacts whose appearance resembles snow, such as white road markings. However, these regions generally do not receive high predicted coverage values, instead tending to remain closer to the intermediate range (around 50\%).
 
 
-% \begin{table*}[t]
-%   \centering
-%   \caption{Ablation study where the proposed TrajFusionNet+ architecture is compared with various architectural modifications.}
-%   \resizebox{0.85\textwidth}{!}{%
-%   \begin{tabular}{cllcccccccccc}
-%     \toprule
-%     \multicolumn{2}{c}{\multirow{2}{*}{Scenario}} & \multirow{2}{*}{Branch} & \multicolumn{5}{c}{PIE} & \multicolumn{5}{c}{JAAD{\scriptsize all}} \\
-%     \cmidrule(lr){4-8} \cmidrule(lr){9-13}
-%     & & & Acc & AUC & F1 & P & R & Acc & AUC & F1 & P & R \\
-%     \toprule
-%     base & \makecell[l]{TrajFusionNet+ architecture} & \multicolumn{1}{c}{---} & 0.93 & 0.91 & 0.87 & 0.86 & 0.88 & 0.89 & 0.86 & 0.73 & 0.65 & 0.82 \\ \hline
-%     1 & \makecell[l]{Remove GAM branch} & GAM & 0.92 & 0.90 & 0.86 & 0.87 & 0.85 & 0.89 & 0.85 & 0.72 & 0.65 & 0.80 \\ \hline
-%     2 & \makecell[l]{Replace TokenGT TF with \\ GCN in GAM branch} & GAM & 0.92 & 0.91 & 0.86 & 0.83 & 0.89 & 0.89 & 0.85 & 0.72 & 0.65 & 0.80 \\ \hline
-%     3 & \makecell[l]{Replace SegFormer with \\ DeepLabV3 for semantic \\ segmentation} & GAM & 0.92 & 0.90 & 0.86 & 0.86 & 0.86 & 0.89 & 0.86 & 0.72 & 0.65 & 0.81 \\ \hline
-%     4 & \makecell[l]{Use a single VAN network \\ in VAM branch instead of \\ applying VANs sequentially } & VAM & 0.92 & 0.91 & 0.86 & 0.84 & 0.89 & 0.89 & 0.84 & 0.70 & 0.65 & 0.76 \\ \hline
-%     5 & \makecell[l]{Remove bounding boxes \\ from scene images} & VAM & 0.92 & 0.91 & 0.87 & 0.85 & 0.89 & 0.87 & 0.80 & 0.64 & 0.60 & 0.69 \\ \hline
-%     6 & \makecell[l]{Remove trajectory prediction \\ from SAM branch} & SAM & 0.91 & 0.89 & 0.84 & 0.83 & 0.85 & 0.89 & 0.86 & 0.72 & 0.64 & 0.81 \\ \hline
-%     7 & \makecell[l]{Remove vehicle speed \\ from input modalities} & SAM & 0.90 & 0.86 & 0.81 & 0.87 & 0.76 & 0.88 & 0.86 & 0.71 & 0.61 & 0.84 \\
-%     \bottomrule  
-%   \end{tabular}
-%   }
-%   \label{tab:ablation_study}
-% \end{table*}
+% \subsection{Ablation Study}
 
 \section*{Conclusion}
 
-% In this work, we introduced TrajFusionNet+, a novel model for pedestrian crossing intention prediction that extends our earlier TrajFusionNet architecture. The model integrates three branches: a Sequence Attention Module for pedestrian trajectory modeling; a Visual Attention Module that utilizes a visual representation of the pedestrian trajectories by overlaying observed and predicted bounding boxes onto scene images; and a new Graph Attention Module that uses a TokenGT graph transformer to capture the relational dependencies between pedestrians and traffic elements. TrajFusionNet+ achieves improved state-of-the-art performance on the PIE and JAAD datasets. Additionally, we proposed a new evaluation protocol for pedestrian crossing intention prediction, where models are trained jointly on the PIE and JAAD datasets and evaluated separately on each. This protocol showed an improved generalization capability of TrajFusionNet+ compared to existing state-of-the-art methods.
+We introduced a recursive self-distillation pipeline that learns dense road snow coverage maps from image-level labels only, combining a structural teacher, coarse-to-fine self-distillation and a final calibration step. It achieves the lowest MAE among the evaluated configurations and baselines while producing maps that follow the structure of the input image.
 
-\appendices
+Future work could explore the method's generalization to additional snow coverage datasets, including those with categorical labels, as well as to other road conditions (e.g., rain and ice). The method's applicability to binary snow detection (snow vs. no snow), rather than regression, could also be investigated.
 
-\section{Baseline Evaluation}
-\label{sec:evaluation_baselines}
+% \appendices
 
-We compare baseline models across different input resolutions in Table~\ref{tab:baseline_evaluation}. For each model, the input resolution was progressively increased until training exceeded the GPU's available 12 GB of VRAM. Additionally, all models were evaluated at a resolution of $28 \times 28$, with a CLS token supplied by the frozen global predictor. 
+% \section{Baseline Evaluation}
+% \label{sec:evaluation_baselines}
 
-\begin{table}[t]
-\centering
-\caption{Comparison of baseline models across input resolutions. $\downarrow$: lower is better; $\uparrow$: higher is better.}
-\label{tab:baseline_evaluation}
-\small
-\setlength{\tabcolsep}{5pt}
-\resizebox{0.5\textwidth}{!}{%
-\begin{tabular}{lcccccccc}
-\toprule
-\textbf{Model} & \textbf{Resolution} & \makecell{\textbf{Global}\\\textbf{cond.}} & \textbf{MAE} $\downarrow$ & \textbf{Corr.} $\uparrow$ & \textbf{Edge align.} $\uparrow$ & \makecell{\textbf{Weighted}\\\textbf{corr.} $\uparrow$} & \makecell{\textbf{Weighted}\\\textbf{edge align.} $\uparrow$} \\
-\midrule
-\multirow{6}{*}{\makecell[l]{Swin\\Transformer}}
- & $224\times224$ &            & 1.37 & 0.29 & 0.33 & 0.27 & 0.30 \\
- & $112\times112$ &            & 1.29 & 0.36 & 0.30 & 0.33 & 0.27 \\
- & $56\times56$   &            & 1.38 & 0.47 & 0.40 & 0.27 & 0.21 \\
- & $28\times28$   &            & 1.19 & 0.27 & 0.29 & 0.16 & 0.17 \\
- & $28\times28$   & \checkmark & 0.84 & 0.40 & 0.43 & 0.03 & 0.03 \\
- & $14\times14$   &            & 1.21 & 0.14 & 0.26 & 0.08 & 0.12 \\
-\midrule
-\multirow{4}{*}{ViT}
- & $56\times56$   &            & 1.05 & 0.28 & 0.41 & 0.23 & 0.28 \\
- & $28\times28$   &            & 0.98 & 0.49 & 0.44 & 0.28 & 0.25 \\
- & $28\times28$   & \checkmark & 0.80 & 0.27 & 0.29 & 0.02 & 0.02 \\
- & $14\times14$   &            & 0.93 & 0.51 & 0.40 & 0.18 & 0.13 \\
-\midrule
-\multirow{4}{*}{ExCEL}
- & $56\times56$   &            & --   & --   & --   & --   & --   \\
- & $28\times28$   &            & 1.04 & 0.42 & 0.31 & 0.09 & 0.07 \\
- & $28\times28$   & \checkmark & 0.82 & 0.23 & 0.20 & 0.02 & 0.02 \\
- & $14\times14$   &            & 1.00 & 0.27 & 0.21 & 0.06 & 0.04 \\
-\bottomrule
-\end{tabular}
-}
-\end{table}
+% We compare baseline models across different input resolutions in Table~\ref{tab:baseline_evaluation}. For each model, the input resolution was progressively increased until training exceeded the GPU's available 12 GB of VRAM. Additionally, all models were evaluated at a resolution of $28 \times 28$, with a CLS token supplied by the frozen global predictor. 
 
-The weighted metrics account for the spatial contrast of the predicted heatmaps by applying a weighting factor ranging from 0 for a flat heatmap to 1 for the maximum achievable contrast. The latter is defined by the maximum achievable standard deviation of a bounded map whose mean equals the ground-truth global snow coverage label.
+% \begin{table}[t]
+% \centering
+% \caption{Comparison of baseline models across input resolutions. $\downarrow$: lower is better; $\uparrow$: higher is better.}
+% \label{tab:baseline_evaluation}
+% \small
+% \setlength{\tabcolsep}{5pt}
+% \resizebox{0.5\textwidth}{!}{%
+% \begin{tabular}{lcccccccc}
+% \toprule
+% \textbf{Model} & \textbf{Resolution} & \makecell{\textbf{Global}\\\textbf{cond.}} & \textbf{MAE} $\downarrow$ & \textbf{Corr.} $\uparrow$ & \textbf{Edge align.} $\uparrow$ & \makecell{\textbf{Weighted}\\\textbf{corr.} $\uparrow$} & \makecell{\textbf{Weighted}\\\textbf{edge align.} $\uparrow$} \\
+% \midrule
+% \multirow{6}{*}{\makecell[l]{Swin\\Transformer}}
+%  & $224\times224$ &            & 1.37 & 0.29 & 0.33 & 0.27 & 0.30 \\
+%  & $112\times112$ &            & 1.29 & 0.36 & 0.30 & 0.33 & 0.27 \\
+%  & $56\times56$   &            & 1.38 & 0.47 & 0.40 & 0.27 & 0.21 \\
+%  & $28\times28$   &            & 1.19 & 0.27 & 0.29 & 0.16 & 0.17 \\
+%  & $28\times28$   & \checkmark & 0.84 & 0.40 & 0.43 & 0.03 & 0.03 \\
+%  & $14\times14$   &            & 1.21 & 0.14 & 0.26 & 0.08 & 0.12 \\
+% \midrule
+% \multirow{4}{*}{ViT}
+%  & $56\times56$   &            & 1.05 & 0.28 & 0.41 & 0.23 & 0.28 \\
+%  & $28\times28$   &            & 0.98 & 0.49 & 0.44 & 0.28 & 0.25 \\
+%  & $28\times28$   & \checkmark & 0.80 & 0.27 & 0.29 & 0.02 & 0.02 \\
+%  & $14\times14$   &            & 0.93 & 0.51 & 0.40 & 0.18 & 0.13 \\
+% \midrule
+% \multirow{4}{*}{ExCEL}
+%  & $56\times56$   &            & --   & --   & --   & --   & --   \\
+%  & $28\times28$   &            & 1.04 & 0.42 & 0.31 & 0.09 & 0.07 \\
+%  & $28\times28$   & \checkmark & 0.82 & 0.23 & 0.20 & 0.02 & 0.02 \\
+%  & $14\times14$   &            & 1.00 & 0.27 & 0.21 & 0.06 & 0.04 \\
+% \bottomrule
+% \end{tabular}
+% }
+% \end{table}
 
-We observe that most metrics improve as the resolution increases from $14\times14$ to $28\times28$, but tend to deteriorate at higher resolutions. We also observe a substantial decrease in both weighted correlation and weighted edge alignment when global conditioning is introduced. This suggests that the resulting spatial maps exhibit nearly uniform snow coverage values, despite being conditioned on the global snow coverage prediction. 
+% The weighted metrics account for the spatial contrast of the predicted maps by applying a weighting factor ranging from 0 for a flat map to 1 for the maximum achievable contrast. The latter is defined by the maximum achievable standard deviation of a bounded map whose mean equals the ground-truth global snow coverage label.
 
+% We observe that most metrics improve as the resolution increases from $14\times14$ to $28\times28$, but tend to deteriorate at higher resolutions. We also observe a substantial decrease in both weighted correlation and weighted edge alignment when global conditioning is introduced. This suggests that the resulting spatial maps exhibit nearly uniform snow coverage values, despite being conditioned on the global snow coverage prediction. 
+
+% Examples of snow coverage maps generated by the student model obtained through the proposed recursive self-distillation pipeline are presented in Figure~\ref{fig:figure1_examples}. The examples illustrate the model's ability to estimate snow coverage across highway scenes captured from different viewpoints and exhibiting varying levels and spatial distributions of snow. The bottom-left example depicts a particularly challenging highway configuration involving overpasses above another highway, while the bottom-right example shows a highway scene in an urban setting.
 
 
 % \section*{Acknowledgments}
@@ -592,34 +572,7 @@ We observe that most metrics improve as the resolution increases from $14\times1
 \bibliography{references}
 }
 
-% \begin{thebibliography}{references}
-% \bibliographystyle{IEEEtran}
 
-% \bibitem{ref1}
-% {\it{Mathematics Into Type}}. American Mathematical Society. [Online]. Available: https://www.ams.org/arc/styleguide/mit-2.pdf
-
-% \end{thebibliography}
-
-
-%\section{Biography Section}
-% If you have an EPS/PDF photo (graphicx package needed), extra braces are
-%  needed around the contents of the optional argument to biography to prevent
-%  the LaTeX parser from getting confused when it sees the complicated
-%  $\backslash${\tt{includegraphics}} command within an optional argument. (You can create
-%  your own custom macro containing the $\backslash${\tt{includegraphics}} command to make things
-%  simpler here.)
-
-% \bf{If you include a photo:}\vspace{-33pt}
-% \begin{IEEEbiography}[{\includegraphics[width=1in,height=1.25in,clip,keepaspectratio]{figures/FGpic.jpg}}]{François G. Landry}
-% received a B.Eng. in Electrical Engineering (2020) and a B.Sc.A. in Computer Science (2022), both from the University of Moncton (Canada). He is currently pursuing an M.Sc. in Computer Science also at the University of Moncton. He has been working in the industry as a data scientist and software developer since 2020. His research interests include artificial intelligence, deep learning, computer vision, and their application to the field of transportation.
-% \end{IEEEbiography}
-
-% \begin{IEEEbiography}[{\includegraphics[width=1in,height=1.25in,clip,keepaspectratio]{figures/MApic.jpg}}]{Moulay A. Akhloufi}
-% received his M.Sc. and a Ph.D. in Electrical Engineering from Ecole Polytechnique of Montreal and Laval University (Canada), respectively. He also holds an MBA from Laval University. He is currently Professor in the University of Moncton (Canada) and Head of the Perception, Robotics, and Intelligent Machines Group. Before joining the University of Moncton in 2016, he worked in the industry and technology transfer in the areas of computer vision and robotics for over 15 years. He is a Senior Member of IEEE and member of SPIE.
-% \end{IEEEbiography}
-
-
-% \vspace{11pt}
 
 \vfill
 
